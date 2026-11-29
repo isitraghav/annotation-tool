@@ -1,0 +1,36 @@
+# Everything the app itself does NOT install.
+#
+# Training and layout detection run as separate `uv run` processes with their
+# own inline dependency blocks, so nothing here is needed to run - or build -
+# the annotation tool. This file exists for two other cases: setting up a
+# development environment where you want the whole suite importable, and CI,
+# where the differential tests compare the app's own small implementations
+# against the libraries they replaced.
+#
+#   ai/_dbscan.py     <- scikit-learn's DBSCAN
+#   ai/_morphology.py <- scipy.ndimage
+#   ai/classifier.py  <- ultralytics + torch (via the ONNX export)
+#
+# Those tests skip when these are absent, so an environment without this file
+# installed still passes - it just checks a lot less.
+#
+#   pip install -r requirements.txt -r requirements-train.txt
+
+-r requirements.txt
+
+# Layout reconstruction: DBSCAN detection fusion, cKDTree in the dmy path.
+scikit-learn>=1.3
+scipy>=1.11
+
+# YOLO training and the .pt -> .onnx export (tools/export_models.py).
+# CPU wheels are enough for the tests; GPU training pins its own CUDA index
+# inside train_hotspot.py / _detect_cli.py.
+torch
+torchvision
+ultralytics
+
+# Tile-pyramid dataset extraction (extract_pmtiles_dataset.py).
+pmtiles
+opencv-python-headless
+
+pytest>=8.0

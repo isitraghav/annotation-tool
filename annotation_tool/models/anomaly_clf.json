@@ -1,0 +1,16 @@
+{
+  "model": "anomaly_clf.onnx",
+  "source": "anomaly_clf.pt",
+  "source_sha256": "5ad1a50f63399b97ae5c900121d95eaf6c6d2a97b064d9f2e6636fba3611e832",
+  "exported_from_commit": "ee6fbd0",
+  "classes": [
+    "Bypass_Diode",
+    "Cell",
+    "Multi_Cell",
+    "Normal"
+  ],
+  "imgsz": 64,
+  "note": "YOLO11n-cls fine-tune; ships as the default P-key scan model.",
+  "val_accuracy": null,
+  "val_per_class": null
+}

@@ -1,0 +1,38 @@
+# Dependencies for the annotation tool itself.
+# Install with: pip install -r requirements.txt
+#
+# The offline/training scripts (train.py, train_obb.py, train_hotspot.py,
+# tools/export_models.py, generate/_detect*_cli.py, extract_pmtiles_dataset.py)
+# declare their own dependencies inline for `uv run` and are NOT listed here -
+# see requirements-train.txt for what those add, and why they stay separate.
+
+# GUI (annotation tool)
+PyQt5>=5.15
+
+# Geospatial
+geopandas>=0.14
+shapely>=2.0
+rasterio>=1.3
+pyproj>=3.6
+pyogrio>=0.7
+
+# Numerical / image
+numpy>=1.26
+Pillow>=10.0
+piexif>=1.1
+
+# Model inference. The scan models run here and only here: the image classifier
+# is a YOLO11n-cls exported to ONNX (ai/classifier.py) and the hotspot model is
+# a small MLP evaluated in numpy (ai/hotspot_model.py). Neither needs PyTorch,
+# which is why it is not in this file.
+onnxruntime>=1.17
+
+# EL testing exports (xlsx)
+openpyxl>=3.1
+
+# Utilities
+tqdm>=4.0
+
+# Self-update: signed release feed on sylo.cloud
+requests>=2.31
+cryptography>=42.0

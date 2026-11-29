@@ -1,0 +1,55 @@
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.log
+.pytest_cache/
+
+# YOLO & ML specific ignores
+*.pt
+datasets/
+yolo_dataset/
+yolo_dataset_split/
+runs/
+output_overlays/
+folder1/
+*.geojson
+*.shp
+*.dbf
+*.shx
+*.prj
+*.cpg
+*.csv
+
+# Not published: DJI's SDK is partly under their EULA (download it from DJI and
+# unpack it here), the trained models, and demo photos that carry site GPS.
+dji_thermal_sdk_v1.8_20250829/
+annotation_tool/models/*.onnx
+assets/demo*.jpg
+
+# IDE files
+.vscode/
+.idea/
+
+training_data/
+dist/
+build/
+
+# Per-site hotspot model and its export. No default ships with the app (see
+# CLAUDE.md 4.2) - each site trains its own, so these are local artifacts.
+hotspot_model.npz
+hotspot_model.json

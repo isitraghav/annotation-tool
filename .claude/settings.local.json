@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-ChildItem -Path \"C:\\\\Users\\\\raghav\\\\Desktop\\\\ai-assisted-thermal-annotation\" -Recurse -Directory)",
+      "Bash(Select-Object -ExpandProperty FullName)",
+      "PowerShell(\\(Get-ChildItem -Path \"C:\\\\Users\\\\raghav\\\\Desktop\\\\ai-assisted-thermal-annotation\" -Depth 0\\) | Where-Object { $_.PSIsContainer } | Select-Object Name)",
+      "PowerShell(\\(Get-ChildItem -Path \"C:\\\\Users\\\\raghav\\\\Desktop\\\\ai-assisted-thermal-annotation\" -Depth 0\\) | Where-Object { -not $_.PSIsContainer } | Select-Object Name)",
+      "PowerShell(dir \"C:\\\\Users\\\\raghav\\\\Desktop\\\\ai-assisted-thermal-annotation\\\\annotation_tool\" -Recurse | Where-Object { $_.Name -match '\\\\.\\(js|node\\)$' -or $_.Name -eq 'server' -or $_.Name -eq 'routes' } | Select-Object FullName)",
+      "Bash(Get-ChildItem -Path \"C:\\\\Users\\\\raghav\\\\Desktop\\\\sylo\" -Recurse -Filter \"schema.prisma\")",
+      "Bash(Select-Object -First 5)"
+    ]
+  }
+}

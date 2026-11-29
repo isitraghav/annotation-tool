@@ -1,0 +1,49 @@
+Hotspot classifier training report
+========================================
+Model: hotspot_model.pt
+Best validation accuracy: 0.9636
+Classes: ['Bypass_Diode', 'Cell', 'Module_Missing', 'Module_Offline', 'Multi_Cell', 'Normal']
+Total samples per class: {'Bypass_Diode': 16, 'Cell': 14, 'Module_Missing': 1, 'Module_Offline': 2, 'Multi_Cell': 17, 'Normal': 678}
+
+Confusion matrix (rows = true class, columns = predicted class):
+                 Bypass_D     Cell Module_M Module_O Multi_Ce   Normal
+  Bypass_Diode          6        0        0        0        0        0
+  Cell                  0        1        0        0        1        0
+  Module_Missing        0        0        0        0        0        0
+  Module_Offline        0        0        0        1        0        0
+  Multi_Cell            0        1        0        0        0        1
+  Normal                0        1        0        0        0       98
+
+Validation report:
+                precision    recall  f1-score   support
+
+  Bypass_Diode       1.00      1.00      1.00         6
+          Cell       0.33      0.50      0.40         2
+Module_Missing       0.00      0.00      0.00         0
+Module_Offline       1.00      1.00      1.00         1
+    Multi_Cell       0.00      0.00      0.00         2
+        Normal       0.99      0.99      0.99        99
+
+      accuracy                           0.96       110
+     macro avg       0.55      0.58      0.56       110
+  weighted avg       0.96      0.96      0.96       110
+
+Permutation feature importance (val set, sorted):
+  p90_t            0.1733 ± 0.0216
+  mean_t           0.0255 ± 0.0116
+  std_t            0.0206 ± 0.0052
+  blob_cy          0.0194 ± 0.0045
+  edge_sharpness   0.0188 ± 0.0102
+  delta_t          0.0145 ± 0.0119
+  blob_area_frac_total 0.0139 ± 0.0087
+  blob_cx          0.0127 ± 0.0045
+  rel_peak_t       0.0103 ± 0.0065
+  blob_edge_dist   0.0067 ± 0.0040
+  hot_frac         0.0036 ± 0.0045
+  blob_area_frac   0.0036 ± 0.0045
+  blob_elong       0.0012 ± 0.0031
+  blob_centroid_spread 0.0000 ± 0.0000
+  blob_size_cv     0.0000 ± 0.0000
+  n_blobs          0.0000 ± 0.0000
+  rel_mean_t       -0.0012 ± 0.0080
+  blob_fill_ratio  -0.0067 ± 0.0040

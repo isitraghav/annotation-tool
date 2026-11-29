@@ -1,0 +1,248 @@
+"""Left sidebar: scrollable image list with thumbnails and annotation counts."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import concurrent.futures
+
+from PyQt5.QtCore import Qt, QSize, pyqtSignal, QThread, QMutex, QEvent
+from PyQt5.QtGui import QPixmap, QImage
+from PyQt5.QtWidgets import (
+    QWidget, QVBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QAbstractItemView, QLineEdit,
+)
+
+PANEL_W   = 200
+THUMB_W   = 190   # fits inside 200px panel with small margins
+THUMB_H   = 152   # 190 * 512/640 — maintains thermal 5:4 aspect ratio
+ITEM_H    = THUMB_H + 22   # thumb + name label + spacing
+
+
+def _load_thumb(idx: int, path: Path) -> tuple[int, bytes] | None:
+    """Load thumbnail in worker thread; returns (idx, png_bytes) or None."""
+    try:
+        from PIL import Image
+        pil = Image.open(path).convert("RGB")
+        pil.thumbnail((THUMB_W, THUMB_H), Image.LANCZOS)
+        buf = io.BytesIO()
+        pil.save(buf, format="PNG")
+        return idx, buf.getvalue()
+    except Exception:
+        return None
+
+
+class ThumbnailLoader(QThread):
+    """Background thread pool that loads image thumbnails and emits them."""
+
+    thumbnail_ready = pyqtSignal(int, QPixmap)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._queue: list[tuple[int, Path]] = []
+        self._mutex = QMutex()
+        self._running = True
+
+    def enqueue(self, idx: int, path: Path):
+        self._mutex.lock()
+        self._queue.append((idx, path))
+        self._mutex.unlock()
+
+    def stop(self):
+        self._running = False
+
+    def run(self):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futures: dict[concurrent.futures.Future, None] = {}
+            while self._running:
+                self._mutex.lock()
+                batch, self._queue = self._queue[:], []
+                self._mutex.unlock()
+                for idx, path in batch:
+                    futures[pool.submit(_load_thumb, idx, path)] = None
+                done = [f for f in list(futures) if f.done()]
+                for f in done:
+                    del futures[f]
+                    result = f.result()
+                    if result:
+                        idx, png_bytes = result
+                        qimg = QImage()
+                        qimg.loadFromData(png_bytes, "PNG")
+                        px = QPixmap.fromImage(qimg)
+                        self.thumbnail_ready.emit(idx, px)
+                if not batch and not done:
+                    self.msleep(30)
+            # Drain remaining futures cleanly before thread exits
+            for f in futures:
+                f.cancel()
+
+
+class _SmoothList(QListWidget):
+    def wheelEvent(self, event):
+        d = event.angleDelta().y()
+        self.verticalScrollBar().setValue(
+            self.verticalScrollBar().value() - d // 3
+        )
+
+
+class _SearchEdit(QLineEdit):
+    """Search box that swallows single-key app shortcuts while focused.
+
+    The annotation screen binds bare letters (S, V, D, P, O…) as QShortcuts on
+    the window, which would otherwise fire instead of typing into this box.
+    """
+
+    def event(self, e):
+        if e.type() == QEvent.ShortcutOverride:
+            e.accept()
+            return True
+        return super().event(e)
+
+
+class _ImageItemWidget(QWidget):
+    """Single list item: filename label on top, thumbnail below."""
+
+    def __init__(self, name: str):
+        super().__init__()
+        self._name = name
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 2)
+        layout.setSpacing(2)
+
+        self._name_lbl = QLabel(name)
+        self._name_lbl.setAlignment(Qt.AlignCenter)
+        self._name_lbl.setStyleSheet("font-size: 10px; color: #ccc;")
+        self._name_lbl.setFixedHeight(16)
+        layout.addWidget(self._name_lbl)
+
+        self._thumb_lbl = QLabel()
+        self._thumb_lbl.setAlignment(Qt.AlignCenter)
+        self._thumb_lbl.setFixedSize(THUMB_W, THUMB_H)
+        self._thumb_lbl.setStyleSheet("background: #1a1a1a;")
+        self._raw_px: QPixmap | None = None
+        layout.addWidget(self._thumb_lbl)
+
+    def set_pixmap(self, px: QPixmap):
+        self._raw_px = px
+        w = self._thumb_lbl.width() or THUMB_W
+        h = self._thumb_lbl.height() or THUMB_H
+        self._thumb_lbl.setPixmap(px.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def set_count(self, count: int):
+        if count:
+            self._name_lbl.setText(f"{self._name}  [{count}]")
+        else:
+            self._name_lbl.setText(self._name)
+
+
+class ImageListPanel(QWidget):
+    """Left sidebar showing all images as a scrollable list with thumbnails."""
+
+    navigate = pyqtSignal(int)  # absolute image index
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumWidth(150)
+        self._image_paths: list[Path] = []
+        self._annotation_counts: dict[int, int] = {}
+        self._item_widgets: list[_ImageItemWidget] = []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        header = QLabel("Images")
+        header.setAlignment(Qt.AlignCenter)
+        header.setStyleSheet("font-weight: bold; padding: 4px; background: #2a2a2a;")
+        layout.addWidget(header)
+
+        self._search = _SearchEdit()
+        self._search.setPlaceholderText("Search images…")
+        self._search.setClearButtonEnabled(True)
+        self._search.setStyleSheet("padding: 3px; margin: 3px; font-size: 11px;")
+        self._search.textChanged.connect(self._apply_filter)
+        layout.addWidget(self._search)
+
+        self._list = _SmoothList()
+        self._list.setSpacing(2)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._list.itemClicked.connect(self._on_item_clicked)
+        layout.addWidget(self._list)
+
+        self._loader = ThumbnailLoader(self)
+        self._loader.thumbnail_ready.connect(self._on_thumbnail_ready)
+        self._loader.start()
+
+    def set_images(self, image_paths: list[Path]):
+        self._image_paths = list(image_paths)
+        self._annotation_counts.clear()
+        self._item_widgets.clear()
+        self._list.clear()
+
+        for i, p in enumerate(image_paths):
+            widget = _ImageItemWidget(p.name)
+            self._item_widgets.append(widget)
+
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, i)
+            item.setSizeHint(QSize(PANEL_W, ITEM_H))
+            self._list.addItem(item)
+            self._list.setItemWidget(item, widget)
+
+            self._loader.enqueue(i, p)
+
+        self._apply_filter(self._search.text())
+
+    def _apply_filter(self, text: str):
+        """Hide non-matching rows. Rows stay in place so row index == image index."""
+        q = text.strip().lower()
+        for i, p in enumerate(self._image_paths):
+            item = self._list.item(i)
+            if item:
+                item.setHidden(bool(q) and q not in p.name.lower())
+
+    def set_current(self, idx: int):
+        if 0 <= idx < self._list.count():
+            self._list.setCurrentRow(idx)
+            item = self._list.item(idx)
+            if item:
+                self._list.scrollToItem(item)
+
+    def update_annotation_count(self, idx: int, count: int):
+        self._annotation_counts[idx] = count
+        if 0 <= idx < len(self._item_widgets):
+            self._item_widgets[idx].set_count(count)
+
+    def _on_item_clicked(self, item: QListWidgetItem):
+        idx = item.data(Qt.UserRole)
+        if idx is not None:
+            self.navigate.emit(idx)
+
+    def _on_thumbnail_ready(self, idx: int, px: QPixmap):
+        if 0 <= idx < len(self._item_widgets):
+            self._item_widgets[idx].set_pixmap(px)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._relayout_items()
+
+    def _relayout_items(self):
+        w = max(80, self.width() - 10)
+        h = int(w * THUMB_H / THUMB_W)
+        item_h = h + 22
+        for i, widget in enumerate(self._item_widgets):
+            widget._thumb_lbl.setFixedSize(w, h)
+            if widget._raw_px and not widget._raw_px.isNull():
+                widget._thumb_lbl.setPixmap(
+                    widget._raw_px.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+                )
+            item = self._list.item(i)
+            if item:
+                item.setSizeHint(QSize(w + 10, item_h))
+
+    def closeEvent(self, event):
+        self._loader.stop()
+        self._loader.wait(2000)
+        super().closeEvent(event)

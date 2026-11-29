@@ -1,0 +1,630 @@
+"""Main annotation workspace screen.
+
+This module is the orchestrator: it wires signals between the canvas, panel,
+navigator, and session manager. Complex polygon operations are delegated to
+PolygonController (polygon_ops.py) so this file stays focused on:
+
+  - Layout and widget wiring
+  - Keyboard shortcut setup
+  - Image navigation and projection lifecycle
+  - Undo/redo dispatch
+  - Session load/resume
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PyQt5.QtCore import Qt, QTimer, QEvent, pyqtSignal
+from PyQt5.QtWidgets import (
+    QWidget, QHBoxLayout, QVBoxLayout, QShortcut, QMessageBox,
+    QStatusBar, QSplitter, QLabel,
+)
+from PyQt5.QtGui import QKeySequence
+
+from annotation_tool.canvas.image_canvas import ImageCanvas
+from annotation_tool.data.project import ProjectState, AnnotationRecord, MANUAL_POLYGON_BASE
+from annotation_tool.data.preferences import prefs, SHORTCUT_REGISTRY
+from annotation_tool.data.projection_cache import ProjectionCache
+from annotation_tool.data.session import SessionManager, HistoryEntry
+from annotation_tool.screens.polygon_ops import PolygonController
+from annotation_tool.utils.image_utils import extract_exif_datetime
+from annotation_tool.widgets.annotation_panel import AnnotationPanel
+from annotation_tool.widgets.image_navigator import ImageNavigator
+from annotation_tool.widgets.image_list_panel import ImageListPanel
+from annotation_tool.workers.projection_worker import ProjectionWorker
+
+
+class AnnotationScreen(QWidget):
+    """Main annotation workspace.
+
+    Layout::
+
+        [ ImageNavigator  ── top bar ──────────────────── ]
+        [ ImageListPanel | ImageCanvas | AnnotationPanel  ]
+        [ StatusBar  ──────────────────────────────────── ]
+
+    Signal flow:
+      Canvas polygon click → _on_polygon_clicked → panel.load_polygon
+      Panel save           → _on_annotation_saved → canvas.update_polygon_state
+      Navigator nav        → _navigate_to          → ProjectionWorker
+      Projection done      → _on_projection_done   → canvas.populate_polygons
+    """
+
+    back_to_setup = pyqtSignal()
+
+    def __init__(self, project: ProjectState, parent=None):
+        super().__init__(parent)
+        self._project = project
+        self._cache = ProjectionCache(project)
+        self._session = SessionManager(project, self._cache, parent=self)
+        self._session.saved.connect(self._on_saved)
+        self._session.save_state.connect(self._on_save_state)
+
+        # Per-image projection state (populated by _on_projection_done)
+        self._current_pixel_dict: dict = {}
+        self._current_delta_t_dict: dict = {}
+
+        # Background projection workers
+        self._worker: ProjectionWorker | None = None
+        self._prefetch_worker: ProjectionWorker | None = None
+
+        # Registered QShortcuts keyed by action_id for later rebinding
+        self._shortcuts: dict[str, QShortcut] = {}
+
+        self._setup_ui()
+        self._setup_shortcuts()
+        self._canvas.viewport().installEventFilter(self)
+        prefs.changed.connect(self._on_shortcut_pref_changed)
+
+        # Mode-specific configuration
+        image_type = getattr(project, "image_type", "thermal")
+        self._canvas.set_image_type(image_type)
+        self._panel.configure_for_image_type(image_type)
+
+        # Polygon CRUD controller
+        self._poly_ctrl = PolygonController(
+            canvas=self._canvas,
+            project=project,
+            session=self._session,
+            panel=self._panel,
+            navigator=self._navigator,
+        )
+
+        if project.image_paths:
+            self._image_list.set_images(project.image_paths)
+            self._navigate_to(project.current_image_idx)
+
+    # ── Public ────────────────────────────────────────────────────────────────
+
+    def apply_session(self, session_info):
+        """Load annotations from a saved session or GeoJSON import."""
+        if session_info is None:
+            return
+        kind, path = session_info
+        if kind == "session":
+            ok = self._session.load_session(path)
+            if ok:
+                idx = self._project.current_image_idx
+                self._navigate_to(min(idx, len(self._project.image_paths) - 1))
+                self._status_bar.showMessage(
+                    f"Resumed session: {len(self._project.annotations)} annotations loaded."
+                )
+        elif kind == "geojson":
+            ok = self._session.load_geojson(path)
+            if ok:
+                self._status_bar.showMessage(
+                    f"Imported {len(self._project.annotations)} annotations from GeoJSON."
+                )
+            self._refresh_canvas_annotations()
+
+    # ── UI setup ──────────────────────────────────────────────────────────────
+
+    def _setup_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._navigator = ImageNavigator(self)
+        self._navigator.navigate.connect(self._navigate_to)
+        self._navigator.draw_polygon_toggled.connect(self._on_draw_toggled)
+        layout.addWidget(self._navigator)
+
+        self._splitter = QSplitter(Qt.Horizontal)
+        self._splitter.setContentsMargins(0, 0, 0, 0)
+
+        self._image_list = ImageListPanel(self)
+        self._image_list.navigate.connect(self._navigate_to)
+        self._splitter.addWidget(self._image_list)
+
+        self._canvas = ImageCanvas(self)
+        self._canvas.polygon_clicked.connect(self._on_polygon_clicked)
+        self._canvas.polygon_modified.connect(self._on_polygon_modified)
+        self._canvas.manual_polygon_drawn.connect(self._on_manual_polygon_drawn)
+        self._canvas.draw_mode_cancelled.connect(self._on_draw_cancelled)
+        self._navigator.toggle_markings.connect(self._toggle_markings)
+        self._splitter.addWidget(self._canvas)
+
+        self._panel = AnnotationPanel(self)
+        self._panel.annotation_saved.connect(self._on_annotation_saved)
+        self._panel.annotation_cleared.connect(self._on_annotation_cleared)
+        self._canvas.selection_cleared.connect(self._panel.clear_selection)
+        self._splitter.addWidget(self._panel)
+
+        self._splitter.setSizes([200, 900, 360])
+        self._splitter.setStretchFactor(1, 1)
+        layout.addWidget(self._splitter, stretch=1)
+
+        self._status_bar = QStatusBar(self)
+        # Permanent widget, so a failed save stays visible instead of being
+        # overwritten by the next transient showMessage().
+        self._save_warning = QLabel("")
+        self._save_warning.setStyleSheet(
+            "color: white; background: #b00020; padding: 2px 8px; font-weight: bold;")
+        self._save_warning.hide()
+        self._status_bar.addPermanentWidget(self._save_warning)
+        layout.addWidget(self._status_bar)
+        self._status_bar.showMessage("Ready. Click a panel polygon to annotate.")
+
+    # ── Shortcuts ─────────────────────────────────────────────────────────────
+
+    # Maps action_id → (anomaly display name, extra fixed key strings)
+    _FIXED_ANNOTATION_ACTIONS: dict[str, tuple[str, list[str]]] = {
+        "annotate_cell":      ("Cell",                   []),
+        "annotate_multicell": ("Multi Cell",             []),
+        "annotate_bypass":    ("Bypass Diode",           []),
+        "annotate_mod_off":   ("Module Offline",         []),
+        "annotate_mod_miss":  ("Module Missing",         []),
+        "annotate_part_str":  ("Partial String Offline", []),
+        "annotate_phys_dmg":  ("Physical Damage",        []),
+        "annotate_shading":   ("Shading",                []),
+        "annotate_short":     ("Short Circuit",          []),
+        "annotate_str_off":   ("String Offline",         []),
+        "annotate_short_s":   ("Short Circuit",          ["S"]),
+        "annotate_veg":       ("Vegetation",             ["V"]),
+        "annotate_dust":      ("Dust",                   ["D"]),
+    }
+
+    def _annotation_actions(self) -> dict[str, tuple[str, list[str]]]:
+        """Fixed annotate-by-key actions plus any local custom thermal/visual
+        defects added in Preferences (Thermography Defects tab)."""
+        from annotation_tool.data import anomaly_types as at
+        actions = dict(self._FIXED_ANNOTATION_ACTIONS)
+        for action_id, name, _default, _group in at.THERMAL_REGISTRY_SHORTCUT_REGISTRY:
+            actions[action_id] = (name, [])
+        for d in at.custom_defects():
+            actions[at.custom_action_id(d["name"])] = (d["name"], [])
+        return actions
+
+    def _setup_shortcuts(self):
+        sc = self._shortcuts
+
+        def bind(action_id: str, default: str, slot, extra: list[str] | None = None):
+            key = prefs.get(f"shortcut_{action_id}") or default
+            s = QShortcut(QKeySequence(key), self)
+            s.activated.connect(slot)
+            sc[action_id] = s
+            for k in (extra or []):
+                QShortcut(QKeySequence(k), self).activated.connect(slot)
+
+        bind("next_image",      "Space",  self._next_image,          ["N"])
+        bind("prev_image",      "Left",   self._prev_image,          ["A"])
+        bind("fit_view",        "F",      self._canvas.fit_view)
+        bind("toggle_markings", "Q",      self._toggle_markings)
+        bind("zoom_in",         "+",      lambda: self._canvas.scale(1.15, 1.15), ["="])
+        bind("zoom_out",        "-",      lambda: self._canvas.scale(1 / 1.15, 1 / 1.15))
+        bind("undo",            "Ctrl+Z", self._undo)
+        bind("redo",            "Ctrl+Y", self._redo, ["Ctrl+Shift+Z"])
+        bind("clear_selected",  "Del",    self._clear_selected)
+        bind("deselect",        "Esc",    self._deselect)
+        bind("scan_anomalies",  "P",      self._scan_anomalies)
+        bind("scan_hotspot",    "O",      self._scan_hotspot)
+
+        QShortcut(QKeySequence("M"),      self).activated.connect(self._m_key_action)
+        QShortcut(QKeySequence("Ctrl+C"), self).activated.connect(self._copy_selected)
+        QShortcut(QKeySequence("Ctrl+V"), self).activated.connect(self._paste_polygon)
+
+        for action_id, (anomaly, extra) in self._annotation_actions().items():
+            reg_entry = next((r for r in SHORTCUT_REGISTRY if r[0] == action_id), None)
+            default = reg_entry[2] if reg_entry else ""
+            slot = (lambda a=anomaly: lambda: self._annotate_type(a))()
+            bind(action_id, default, slot, extra)
+
+    def _on_shortcut_pref_changed(self, pref_key: str):
+        if not pref_key.startswith("shortcut_"):
+            return
+        action_id = pref_key[len("shortcut_"):]
+        if action_id in self._shortcuts:
+            self._shortcuts[action_id].setKey(QKeySequence(prefs.get(pref_key)))
+
+    def eventFilter(self, obj, event):
+        """Catch single-character annotation keys on the canvas viewport."""
+        if obj is self._canvas.viewport() and event.type() == QEvent.KeyPress:
+            key_text = event.text()
+            if key_text:
+                for action_id, (anomaly, _) in self._annotation_actions().items():
+                    registered = prefs.get(f"shortcut_{action_id}") or ""
+                    if len(registered) == 1 and registered.lower() == key_text.lower():
+                        self._annotate_type(anomaly)
+                        return True
+        return False
+
+    def keyPressEvent(self, event):
+        """Fallback for annotation keys when no child widget intercepted them."""
+        key_text = event.text()
+        if key_text:
+            for action_id, (anomaly, _) in self._annotation_actions().items():
+                registered = prefs.get(f"shortcut_{action_id}") or ""
+                if len(registered) == 1 and registered.lower() == key_text.lower():
+                    self._annotate_type(anomaly)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
+
+    # ── Draw tool ─────────────────────────────────────────────────────────────
+
+    def _on_draw_toggled(self, active: bool):
+        if active:
+            self._canvas.start_draw_mode()
+        else:
+            self._canvas.cancel_draw_mode()
+
+    def _on_draw_cancelled(self):
+        self._navigator.set_draw_mode(False)
+        self._status_bar.showMessage("Draw mode cancelled.")
+
+    def _on_manual_polygon_drawn(self, coords: list):
+        msg = self._poly_ctrl.finish_drawn_polygon(coords, self._current_pixel_dict)
+        self._status_bar.showMessage(msg)
+
+    # ── Markings toggle ───────────────────────────────────────────────────────
+
+    def _toggle_markings(self):
+        self._canvas.toggle_markings()
+        self._navigator.set_toggle_state(self._canvas.markings_visible)
+
+    # ── Navigation ────────────────────────────────────────────────────────────
+
+    def _navigate_to(self, idx: int):
+        if not self._project.image_paths:
+            return
+        idx = max(0, min(idx, len(self._project.image_paths) - 1))
+        self._project.current_image_idx = idx
+        img_path = self._project.image_paths[idx]
+
+        if self._worker and self._worker.isRunning():
+            self._worker.finished.disconnect()
+            self._worker.error.disconnect()
+            self._worker.quit()
+            self._worker.wait(500)
+
+        self._canvas.load_image(img_path)
+        self._panel.clear_selection()
+        self._update_navigator()
+        self._image_list.set_current(idx)
+
+        self._worker = ProjectionWorker(img_path, self._cache, parent=self)
+        self._worker.finished.connect(self._on_projection_done)
+        self._worker.error.connect(self._on_projection_error)
+        self._worker.start()
+
+        self._launch_prefetch(idx + 1)
+
+    def _next_image(self):
+        self._navigate_to(self._project.current_image_idx + 1)
+
+    def _prev_image(self):
+        self._navigate_to(self._project.current_image_idx - 1)
+
+    def _launch_prefetch(self, idx: int):
+        if not (0 <= idx < len(self._project.image_paths)):
+            return
+        if self._prefetch_worker and self._prefetch_worker.isRunning():
+            return
+        path = self._project.image_paths[idx]
+        if self._cache.get(path.stem) is not None:
+            return
+        self._prefetch_worker = ProjectionWorker(path, self._cache, parent=self)
+        self._prefetch_worker.finished.connect(lambda s, pd, dt: None)
+        self._prefetch_worker.start()
+
+    def stop_workers(self) -> None:
+        """Cleanly stop projection threads before the widget is destroyed.
+
+        Prevents Qt's "QThread: Destroyed while thread is still running" on exit.
+        """
+        for attr in ("_worker", "_prefetch_worker"):
+            w = getattr(self, attr, None)
+            if w and w.isRunning():
+                try:
+                    w.finished.disconnect()
+                    w.error.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+                w.quit()
+                w.wait(2000)
+
+    def flush(self) -> bool:
+        """Write any pending edits now. Returns True if everything landed.
+
+        The autosave timers never fire once the app is closing, so shutdown has
+        to drive the save itself rather than trusting the debounce.
+        """
+        return self._session.save()
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        return self._session.has_unsaved_changes
+
+    def closeEvent(self, event):
+        self.stop_workers()
+        super().closeEvent(event)
+
+    # ── Projection result ─────────────────────────────────────────────────────
+
+    def _on_projection_done(self, stem: str, pixel_dict: dict, delta_t_dict: dict):
+        current_img = self._project.image_paths[self._project.current_image_idx]
+        if stem != current_img.stem:
+            return
+
+        # Restore any manually-adjusted pixel coords saved in annotations
+        for shp_idx, rec in self._project.annotations.items():
+            if rec.image_name == current_img.name and getattr(rec, "pixel_coords", None):
+                if shp_idx in pixel_dict:
+                    pixel_dict[shp_idx] = rec.pixel_coords
+
+        self._current_pixel_dict = pixel_dict
+        self._current_delta_t_dict = delta_t_dict
+        self._canvas.populate_polygons(pixel_dict, self._project.annotations)
+
+        sel = self._panel.selected_shp_index
+        if sel is not None and sel in delta_t_dict:
+            self._panel.update_delta_t(delta_t_dict[sel])
+
+        n = len(pixel_dict)
+        self._status_bar.showMessage(
+            f"{current_img.name} — {n} panel(s) visible"
+        )
+
+    def _on_projection_error(self, stem: str, msg: str):
+        current_stem = self._project.image_paths[self._project.current_image_idx].stem
+        if stem == current_stem:
+            self._status_bar.showMessage(f"Projection error: {msg}")
+
+    # ── Polygon selection & modification ──────────────────────────────────────
+
+    def _on_polygon_clicked(self, shp_idx: int):
+        coords = self._current_pixel_dict.get(shp_idx, [])
+        existing_rec = self._project.annotations.get(shp_idx)
+        img_path = self._project.image_paths[self._project.current_image_idx]
+
+        date_str, time_str = extract_exif_datetime(img_path)
+        delta_t = self._current_delta_t_dict.get(shp_idx)
+
+        lon, lat = 0.0, 0.0
+        auto_rack = auto_panel = auto_module = auto_row = auto_col = ""
+
+        if shp_idx < MANUAL_POLYGON_BASE:
+            try:
+                geom = self._project.gdf.geometry.iloc[shp_idx]
+                lon, lat = geom.centroid.x, geom.centroid.y
+                row = self._project.gdf.iloc[shp_idx]
+                auto_rack   = str(row["Rack"])   if "Rack"   in row.index else ""
+                auto_panel  = str(row["Panel"])  if "Panel"  in row.index else ""
+                auto_module = str(row["Module"]) if "Module" in row.index else ""
+                auto_row    = str(row["row"])    if "row"    in row.index else ""
+                auto_col    = str(row["col"])    if "col"    in row.index else ""
+            except Exception:
+                pass
+
+        self._panel.load_polygon(
+            shp_index=shp_idx,
+            pixel_coords=coords,
+            existing_rec=existing_rec,
+            auto_date=date_str,
+            auto_time=time_str,
+            auto_delta_t=delta_t,
+            auto_lon=lon,
+            auto_lat=lat,
+            auto_rack=auto_rack,
+            auto_panel=auto_panel,
+            auto_module=auto_module,
+            auto_row=auto_row,
+            auto_col=auto_col,
+        )
+        self._status_bar.showMessage(
+            f"Selected panel #{shp_idx} — fill in properties and press Enter or a number key."
+        )
+
+    def _on_polygon_modified(self, shp_idx: int, new_coords: list):
+        """Update state after a polygon is dragged or a vertex is moved."""
+        self._current_pixel_dict[shp_idx] = new_coords
+        img_path = self._project.image_paths[self._project.current_image_idx]
+        is_thermal = getattr(self._project, "image_type", "thermal") == "thermal"
+
+        if is_thermal:
+            import copy
+            temp_dict = copy.deepcopy(self._current_delta_t_dict)
+            try:
+                from annotation_tool.data.projection_cache import _compute_delta_t
+                from annotation_tool.workers.projection_worker import _intr_wh_for_image
+                intr_wh = _intr_wh_for_image(self._project, img_path)
+                _compute_delta_t(
+                    img_path, {shp_idx: new_coords}, temp_dict,
+                    getattr(self._project, "drone_model", "M3T"),
+                    intr_wh,
+                )
+                self._current_delta_t_dict[shp_idx] = temp_dict.get(shp_idx)
+            except Exception as e:
+                print(f"Failed to recompute delta_t: {e}")
+
+        rec = self._project.annotations.get(shp_idx)
+        if rec:
+            rec.pixel_coords = new_coords
+            if is_thermal:
+                rec.delta_t = self._current_delta_t_dict.get(shp_idx, rec.delta_t)
+            self._project.annotations[shp_idx] = rec
+            self._session.mark_dirty()
+
+        if self._canvas.get_selected_shp_index() == shp_idx:
+            self._on_polygon_clicked(shp_idx)
+
+    # ── Annotation save / clear ───────────────────────────────────────────────
+
+    def _on_annotation_saved(self, rec: AnnotationRecord):
+        img_path = self._project.image_paths[self._project.current_image_idx]
+        rec.image_name = img_path.name
+
+        before = self._project.annotations.get(rec.shp_index)
+        # Provenance: the panel always builds a fresh record defaulting to
+        # source="manual", which would silently erase "this started as an AI
+        # prediction" the moment a human touches it. Stamp the real lineage
+        # instead — "ai" only survives a re-save that didn't change the
+        # anomaly (e.g. a metadata-only edit); any actual value change on an
+        # AI-descended record becomes "ai_corrected" so training can tell a
+        # human-verified correction apart from an untouched AI guess and from
+        # a module the AI never touched at all.
+        if before is not None and getattr(before, "source", "manual") in ("ai", "ai_corrected"):
+            rec.source = before.source if rec.anomaly == before.anomaly else "ai_corrected"
+
+        self._session.push(HistoryEntry(shp_index=rec.shp_index, before=before, after=rec))
+
+        self._canvas.update_polygon_state(rec.shp_index, rec.anomaly)
+        self._update_navigator()
+        self._status_bar.showMessage(
+            f"Annotated panel #{rec.shp_index} as '{rec.anomaly}'. "
+            f"Total: {len(self._project.annotations)}"
+        )
+
+    def _on_annotation_cleared(self, shp_idx: int):
+        before = self._project.annotations.get(shp_idx)
+        if before is None:
+            return
+        self._session.push(HistoryEntry(shp_index=shp_idx, before=before, after=None))
+        self._canvas.update_polygon_state(shp_idx, None)
+        self._panel.clear_selection()
+        self._canvas.deselect()
+        self._update_navigator()
+        self._status_bar.showMessage(f"Cleared annotation for panel #{shp_idx}.")
+
+    def _clear_selected(self):
+        shp_idx = self._canvas.get_selected_shp_index()
+        if shp_idx is not None:
+            self._on_annotation_cleared(shp_idx)
+
+    def _deselect(self):
+        self._canvas.deselect()
+        self._panel.clear_selection()
+
+    def _annotate_type(self, anomaly_type: str):
+        if self._panel.set_anomaly_by_type(anomaly_type):
+            if self._canvas.get_selected_shp_index() is not None:
+                self._panel.trigger_save()
+
+    # ── Polygon CRUD (delegated to PolygonController) ─────────────────────────
+
+    def _copy_selected(self):
+        msg = self._poly_ctrl.copy_selected(self._current_pixel_dict)
+        self._status_bar.showMessage(msg)
+
+    def _paste_polygon(self):
+        msg = self._poly_ctrl.paste_polygon(self._current_pixel_dict)
+        self._status_bar.showMessage(msg)
+
+    def _m_key_action(self):
+        if len(self._canvas.get_multi_selected()) >= 2:
+            msg = self._poly_ctrl.merge_selected(
+                self._current_pixel_dict, self._current_delta_t_dict
+            )
+            if msg:
+                self._session.mark_dirty()
+                self._update_navigator()
+                self._status_bar.showMessage(msg)
+        else:
+            self._prev_image()
+
+    def _scan_anomalies(self):
+        model_path = prefs.get("model_path")
+        count, err = self._poly_ctrl.scan_modules(
+            self._current_pixel_dict, self._current_delta_t_dict, model_path
+        )
+        if err:
+            self._status_bar.showMessage(err)
+            return
+        if count == 0:
+            self._status_bar.showMessage("No anomalies detected in current image.")
+            return
+        self._session.mark_dirty()
+        self._update_navigator()
+        self._status_bar.showMessage(
+            f"AI scan: marked {count} anomalous module(s). Edit to refine."
+        )
+
+    def _scan_hotspot(self):
+        model_path = prefs.get("hotspot_model_path")
+        count, err = self._poly_ctrl.scan_modules_hotspot(
+            self._current_pixel_dict, self._current_delta_t_dict, model_path
+        )
+        if err:
+            self._status_bar.showMessage(err)
+            return
+        if count == 0:
+            self._status_bar.showMessage("No anomalies detected in current image.")
+            return
+        self._session.mark_dirty()
+        self._update_navigator()
+        self._status_bar.showMessage(
+            f"Hotspot scan: marked {count} anomalous module(s). Edit to refine."
+        )
+
+    # ── Undo / redo ───────────────────────────────────────────────────────────
+
+    def _undo(self):
+        entry = self._session.undo()
+        if entry:
+            self._refresh_after_history(entry)
+            self._status_bar.showMessage(f"Undo: panel #{entry.shp_index}")
+
+    def _redo(self):
+        entry = self._session.redo()
+        if entry:
+            self._refresh_after_history(entry)
+            self._status_bar.showMessage(f"Redo: panel #{entry.shp_index}")
+
+    def _refresh_after_history(self, entry: HistoryEntry):
+        rec = self._project.annotations.get(entry.shp_index)
+        self._canvas.update_polygon_state(entry.shp_index, rec.anomaly if rec else None)
+        self._update_navigator()
+
+    # ── State sync helpers ────────────────────────────────────────────────────
+
+    def _refresh_canvas_annotations(self):
+        """Redraw all polygon states from current project.annotations."""
+        for shp_idx, rec in self._project.annotations.items():
+            self._canvas.update_polygon_state(shp_idx, rec.anomaly)
+        self._update_navigator()
+
+    def _update_navigator(self):
+        idx = self._project.current_image_idx
+        total = len(self._project.image_paths)
+        filename = self._project.image_paths[idx].name if self._project.image_paths else ""
+        self._navigator.set_state(
+            current=idx,
+            total=total,
+            filename=filename,
+            annotated=len(self._project.annotations),
+        )
+        img_count = sum(
+            1 for r in self._project.annotations.values() if r.image_name == filename
+        )
+        self._image_list.update_annotation_count(idx, img_count)
+
+    def _on_saved(self, msg: str):
+        self._status_bar.showMessage(msg)
+
+    def _on_save_state(self, ok: bool, error: str):
+        if ok:
+            self._save_warning.hide()
+        else:
+            self._save_warning.setText(f"UNSAVED — {error}")
+            self._save_warning.show()
