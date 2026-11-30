@@ -18,7 +18,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QTimer, QEvent, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QShortcut, QMessageBox,
-    QStatusBar, QSplitter, QLabel,
+    QStatusBar, QSplitter, QLabel, QApplication, QLineEdit, QAbstractSpinBox,
 )
 from PyQt5.QtGui import QKeySequence
 
@@ -32,7 +32,12 @@ from annotation_tool.utils.image_utils import extract_exif_datetime
 from annotation_tool.widgets.annotation_panel import AnnotationPanel
 from annotation_tool.widgets.image_navigator import ImageNavigator
 from annotation_tool.widgets.image_list_panel import ImageListPanel
-from annotation_tool.workers.projection_worker import ProjectionWorker
+from annotation_tool.workers.projection_worker import ProjectionWorker, ProjectionPrefetcher
+from annotation_tool.canvas import polygon_style
+
+# Read-ahead around the current photo (projection + decode), nearest first.
+PREFETCH_AHEAD = 3
+PREFETCH_BEHIND = 1
 
 
 class AnnotationScreen(QWidget):
@@ -65,9 +70,14 @@ class AnnotationScreen(QWidget):
         self._current_pixel_dict: dict = {}
         self._current_delta_t_dict: dict = {}
 
-        # Background projection workers
+        # Background projection: the on-screen photo's worker, workers for
+        # photos already navigated away from (left to finish, results ignored),
+        # and a prefetcher for the photos around the current one.
         self._worker: ProjectionWorker | None = None
-        self._prefetch_worker: ProjectionWorker | None = None
+        self._retired_workers: list[ProjectionWorker] = []
+        self._prefetcher = ProjectionPrefetcher(self._cache)
+        self._index_by_name: dict[str, int] = {
+            p.name: i for i, p in enumerate(project.image_paths)}
 
         # Registered QShortcuts keyed by action_id for later rebinding
         self._shortcuts: dict[str, QShortcut] = {}
@@ -91,8 +101,11 @@ class AnnotationScreen(QWidget):
             navigator=self._navigator,
         )
 
+        self._session.changed.connect(self._on_session_changed)
+
         if project.image_paths:
             self._image_list.set_images(project.image_paths)
+            self._refresh_all_list_states()
             self._navigate_to(project.current_image_idx)
 
     # ── Public ────────────────────────────────────────────────────────────────
@@ -105,6 +118,7 @@ class AnnotationScreen(QWidget):
         if kind == "session":
             ok = self._session.load_session(path)
             if ok:
+                self._refresh_all_list_states()
                 idx = self._project.current_image_idx
                 self._navigate_to(min(idx, len(self._project.image_paths) - 1))
                 self._status_bar.showMessage(
@@ -117,6 +131,7 @@ class AnnotationScreen(QWidget):
                     f"Imported {len(self._project.annotations)} annotations from GeoJSON."
                 )
             self._refresh_canvas_annotations()
+            self._refresh_all_list_states()
 
     # ── UI setup ──────────────────────────────────────────────────────────────
 
@@ -142,6 +157,7 @@ class AnnotationScreen(QWidget):
         self._canvas.polygon_modified.connect(self._on_polygon_modified)
         self._canvas.manual_polygon_drawn.connect(self._on_manual_polygon_drawn)
         self._canvas.draw_mode_cancelled.connect(self._on_draw_cancelled)
+        self._canvas.multi_selection_changed.connect(self._on_multi_selection_changed)
         self._navigator.toggle_markings.connect(self._toggle_markings)
         self._splitter.addWidget(self._canvas)
 
@@ -163,6 +179,11 @@ class AnnotationScreen(QWidget):
             "color: white; background: #b00020; padding: 2px 8px; font-weight: bold;")
         self._save_warning.hide()
         self._status_bar.addPermanentWidget(self._save_warning)
+        # Always-visible save state: "Unsaved" while edits wait for the
+        # debounced autosave, "Saved" once they are on disk.
+        self._save_state_label = QLabel("")
+        self._save_state_label.setStyleSheet("padding: 0 8px; color: #aaa;")
+        self._status_bar.addPermanentWidget(self._save_state_label)
         layout.addWidget(self._status_bar)
         self._status_bar.showMessage("Ready. Click a panel polygon to annotate.")
 
@@ -207,15 +228,19 @@ class AnnotationScreen(QWidget):
             for k in (extra or []):
                 QShortcut(QKeySequence(k), self).activated.connect(slot)
 
-        bind("next_image",      "Space",  self._next_image,          ["N"])
-        bind("prev_image",      "Left",   self._prev_image,          ["A"])
+        bind("next_image",      "Space",  self._next_image,          ["N", "Right", "PgDown"])
+        bind("prev_image",      "Left",   self._prev_image,          ["A", "PgUp"])
+        bind("mark_reviewed",   "Return", self._mark_reviewed,       ["Enter"])
+        bind("unmark_reviewed", "Shift+Return", self._unmark_reviewed)
+        bind("swap_visual",     "T",      self._swap_visual)
+        bind("save_now",        "Ctrl+S", self._save_now)
         bind("fit_view",        "F",      self._canvas.fit_view)
         bind("toggle_markings", "Q",      self._toggle_markings)
         bind("zoom_in",         "+",      lambda: self._canvas.scale(1.15, 1.15), ["="])
         bind("zoom_out",        "-",      lambda: self._canvas.scale(1 / 1.15, 1 / 1.15))
         bind("undo",            "Ctrl+Z", self._undo)
         bind("redo",            "Ctrl+Y", self._redo, ["Ctrl+Shift+Z"])
-        bind("clear_selected",  "Del",    self._clear_selected)
+        bind("clear_selected",  "Del",    self._clear_selected,      ["Backspace"])
         bind("deselect",        "Esc",    self._deselect)
         bind("scan_anomalies",  "P",      self._scan_anomalies)
         bind("scan_hotspot",    "O",      self._scan_hotspot)
@@ -292,11 +317,10 @@ class AnnotationScreen(QWidget):
         self._project.current_image_idx = idx
         img_path = self._project.image_paths[idx]
 
-        if self._worker and self._worker.isRunning():
-            self._worker.finished.disconnect()
-            self._worker.error.disconnect()
-            self._worker.quit()
-            self._worker.wait(500)
+        # The previous photo's projection is not waited for (that froze the UI
+        # for up to half a second per step): it is disconnected and left to
+        # finish into the cache, so stepping back to it is instant.
+        self._retire_worker()
 
         self._canvas.load_image(img_path)
         self._panel.clear_selection()
@@ -308,7 +332,8 @@ class AnnotationScreen(QWidget):
         self._worker.error.connect(self._on_projection_error)
         self._worker.start()
 
-        self._launch_prefetch(idx + 1)
+        self._launch_prefetch(idx)
+        self._update_legend()
 
     def _next_image(self):
         self._navigate_to(self._project.current_image_idx + 1)
@@ -317,24 +342,37 @@ class AnnotationScreen(QWidget):
         self._navigate_to(self._project.current_image_idx - 1)
 
     def _launch_prefetch(self, idx: int):
-        if not (0 <= idx < len(self._project.image_paths)):
-            return
-        if self._prefetch_worker and self._prefetch_worker.isRunning():
-            return
-        path = self._project.image_paths[idx]
-        if self._cache.get(path.stem) is not None:
-            return
-        self._prefetch_worker = ProjectionWorker(path, self._cache, parent=self)
-        self._prefetch_worker.finished.connect(lambda s, pd, dt: None)
-        self._prefetch_worker.start()
+        """Project and decode the photos around ``idx`` in the background,
+        nearest first in both directions (ahead before behind)."""
+        paths = self._project.image_paths
+        order = []
+        for k in range(1, PREFETCH_AHEAD + 1):
+            if idx + k < len(paths):
+                order.append(paths[idx + k])
+            if k <= PREFETCH_BEHIND and idx - k >= 0:
+                order.append(paths[idx - k])
+        self._prefetcher.set_window(order)
+        self._canvas.prefetch([paths[idx]] + order)
+
+    def _retire_worker(self):
+        w = self._worker
+        self._worker = None
+        if w is not None and w.isRunning():
+            for sig in (w.finished, w.error):
+                try:
+                    sig.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            self._retired_workers.append(w)
+        self._retired_workers = [r for r in self._retired_workers if r.isRunning()]
 
     def stop_workers(self) -> None:
         """Cleanly stop projection threads before the widget is destroyed.
 
         Prevents Qt's "QThread: Destroyed while thread is still running" on exit.
         """
-        for attr in ("_worker", "_prefetch_worker"):
-            w = getattr(self, attr, None)
+        self._prefetcher.stop()
+        for w in [self._worker, *self._retired_workers]:
             if w and w.isRunning():
                 try:
                     w.finished.disconnect()
@@ -508,6 +546,12 @@ class AnnotationScreen(QWidget):
         self._status_bar.showMessage(f"Cleared annotation for panel #{shp_idx}.")
 
     def _clear_selected(self):
+        multi = self._canvas.get_multi_selected()
+        if multi:
+            n = self._poly_ctrl.clear_many(multi)
+            self._after_bulk_edit()
+            self._status_bar.showMessage(f"Cleared {n} of {len(multi)} selected panel(s).")
+            return
         shp_idx = self._canvas.get_selected_shp_index()
         if shp_idx is not None:
             self._on_annotation_cleared(shp_idx)
@@ -517,9 +561,107 @@ class AnnotationScreen(QWidget):
         self._panel.clear_selection()
 
     def _annotate_type(self, anomaly_type: str):
+        multi = self._canvas.get_multi_selected()
+        if multi:
+            # A defect key on a box / Shift+click selection marks all of them.
+            n = self._poly_ctrl.annotate_many(
+                multi, anomaly_type, self._current_pixel_dict, self._current_delta_t_dict)
+            self._after_bulk_edit()
+            self._status_bar.showMessage(
+                f"Marked {n} selected panel(s) as '{anomaly_type}'. "
+                f"Total: {len(self._project.annotations)}")
+            return
         if self._panel.set_anomaly_by_type(anomaly_type):
             if self._canvas.get_selected_shp_index() is not None:
                 self._panel.trigger_save()
+
+    def _after_bulk_edit(self):
+        self._update_navigator()
+
+    def _on_multi_selection_changed(self, indices: list):
+        if indices:
+            self._status_bar.showMessage(
+                f"{len(indices)} panel(s) selected — press a defect key to mark all, "
+                f"Del to clear, M to merge, Esc to deselect.")
+
+    # ── Review / visual twin / save ───────────────────────────────────────────
+
+    def _focus_in_field(self) -> bool:
+        """Enter in a text field confirms that field (as on the platform bench)
+        instead of marking the photo reviewed."""
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            fw.clearFocus()
+            self._canvas.setFocus()
+            if self._panel.selected_shp_index is not None:
+                self._panel.trigger_save()
+            return True
+        return False
+
+    def _mark_reviewed(self):
+        if self._focus_in_field() or not self._project.image_paths:
+            return
+        idx = self._project.current_image_idx
+        name = self._project.image_paths[idx].name
+        self._session.set_reviewed(name, True)
+        reviewed = len(self._project.reviewed)
+        nxt = self._image_list.next_in_filter(idx)
+        if nxt is None:
+            nxt = idx + 1 if idx + 1 < len(self._project.image_paths) else None
+        if nxt is not None:
+            self._navigate_to(nxt)
+        self._status_bar.showMessage(
+            f"{name} reviewed ({reviewed}/{len(self._project.image_paths)})."
+            + ("" if nxt is not None else " That was the last photo."))
+
+    def _unmark_reviewed(self):
+        if not self._project.image_paths:
+            return
+        name = self._project.image_paths[self._project.current_image_idx].name
+        if self._session.set_reviewed(name, False):
+            self._status_bar.showMessage(f"{name} is no longer marked reviewed.")
+
+    def _visual_twin(self, path: Path) -> Path | None:
+        """The paired visual photo DJI writes next to a thermal one
+        (…_T.JPG <-> …_V.JPG, also _W wide), if it is on disk."""
+        stem = path.stem
+        if len(stem) < 2 or stem[-2] != "_" or stem[-1].upper() != "T":
+            return None
+        for suffix in ("V", "W"):
+            for ext in (path.suffix, ".JPG", ".jpg", ".jpeg", ".JPEG"):
+                cand = path.with_name(f"{stem[:-1]}{suffix}{ext}")
+                if cand.exists():
+                    return cand
+        return None
+
+    def _swap_visual(self):
+        if not self._project.image_paths:
+            return
+        if self._canvas.showing_twin is not None:
+            self._canvas.show_twin(None)
+            self._status_bar.showMessage("Back to the thermal photo.")
+            return
+        img = self._project.image_paths[self._project.current_image_idx]
+        twin = self._visual_twin(img)
+        if twin is None:
+            self._status_bar.showMessage(f"No paired visual photo for {img.name} in this folder.")
+            return
+        self._canvas.show_twin(twin)
+        self._status_bar.showMessage(
+            f"{twin.name} — paired visual photo, outlines hidden (frames differ). T: back to thermal.")
+
+    def _save_now(self):
+        ok = self._session.save()
+        self._save_state_label.setText("Saved" if ok else "Unsaved")
+        if ok:
+            self._status_bar.showMessage(
+                f"Saved {len(self._project.annotations)} annotation(s) and exports.")
+
+    def _on_session_changed(self):
+        if self._session.has_unsaved_changes:
+            self._save_state_label.setText("Unsaved")
+        if self._project.image_paths:
+            self._refresh_list_state(self._project.current_image_idx)
 
     # ── Polygon CRUD (delegated to PolygonController) ─────────────────────────
 
@@ -580,20 +722,37 @@ class AnnotationScreen(QWidget):
     # ── Undo / redo ───────────────────────────────────────────────────────────
 
     def _undo(self):
-        entry = self._session.undo()
-        if entry:
-            self._refresh_after_history(entry)
-            self._status_bar.showMessage(f"Undo: panel #{entry.shp_index}")
+        entries = self._session.undo_step()
+        if entries:
+            self._refresh_after_history(entries)
+            self._status_bar.showMessage(f"Undo: {self._describe(entries)}")
 
     def _redo(self):
-        entry = self._session.redo()
-        if entry:
-            self._refresh_after_history(entry)
-            self._status_bar.showMessage(f"Redo: panel #{entry.shp_index}")
+        entries = self._session.redo_step()
+        if entries:
+            self._refresh_after_history(entries)
+            self._status_bar.showMessage(f"Redo: {self._describe(entries)}")
 
-    def _refresh_after_history(self, entry: HistoryEntry):
-        rec = self._project.annotations.get(entry.shp_index)
-        self._canvas.update_polygon_state(entry.shp_index, rec.anomaly if rec else None)
+    @staticmethod
+    def _describe(entries: list[HistoryEntry]) -> str:
+        ids = sorted({e.shp_index for e in entries})
+        return f"panel #{ids[0]}" if len(ids) == 1 else f"{len(ids)} panels"
+
+    def _refresh_after_history(self, entries: list[HistoryEntry]):
+        touched = {e.shp_index for e in entries}
+        for idx in touched:
+            rec = self._project.annotations.get(idx)
+            self._canvas.update_polygon_state(idx, rec.anomaly if rec else None)
+        sel = self._panel.selected_shp_index
+        if sel is not None and sel in touched:
+            self._on_polygon_clicked(sel)
+        # Records on other photos changed too (an undone scan elsewhere).
+        names = {e.after.image_name for e in entries if e.after} | \
+                {e.before.image_name for e in entries if e.before}
+        for n in names:
+            i = self._index_by_name.get(n)
+            if i is not None:
+                self._refresh_list_state(i)
         self._update_navigator()
 
     # ── State sync helpers ────────────────────────────────────────────────────
@@ -613,16 +772,62 @@ class AnnotationScreen(QWidget):
             total=total,
             filename=filename,
             annotated=len(self._project.annotations),
+            reviewed=len(self._project.reviewed),
+            is_reviewed=filename in self._project.reviewed,
         )
-        img_count = sum(
-            1 for r in self._project.annotations.values() if r.image_name == filename
-        )
-        self._image_list.update_annotation_count(idx, img_count)
+        if self._project.image_paths:
+            self._refresh_list_state(idx)
+        self._update_legend()
+
+    @staticmethod
+    def _defect_hex(anomaly: str) -> str:
+        s = polygon_style.get()
+        line, _fill = polygon_style.defect_colors(anomaly, s.annotated_line, s.annotated_fill)
+        return line.name()
+
+    def _types_on(self, image_name: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for r in self._project.annotations.values():
+            if r.image_name == image_name and r.anomaly and r.anomaly != "None":
+                out[r.anomaly] = out.get(r.anomaly, 0) + 1
+        return out
+
+    def _refresh_list_state(self, idx: int):
+        name = self._project.image_paths[idx].name
+        types = self._types_on(name)
+        count = sum(1 for r in self._project.annotations.values() if r.image_name == name)
+        self._image_list.set_image_state(
+            idx, count, name in self._project.reviewed,
+            [self._defect_hex(t) for t in sorted(types)])
+
+    def _refresh_all_list_states(self):
+        """Counts, ticks and defect dots for every photo (start / resume / import)."""
+        per: dict[str, dict[str, int]] = {}
+        counts: dict[str, int] = {}
+        for r in self._project.annotations.values():
+            counts[r.image_name] = counts.get(r.image_name, 0) + 1
+            if r.anomaly and r.anomaly != "None":
+                d = per.setdefault(r.image_name, {})
+                d[r.anomaly] = d.get(r.anomaly, 0) + 1
+        for i, p in enumerate(self._project.image_paths):
+            types = per.get(p.name, {})
+            self._image_list.set_image_state(
+                i, counts.get(p.name, 0), p.name in self._project.reviewed,
+                [self._defect_hex(t) for t in sorted(types)])
+
+    def _update_legend(self):
+        if not self._project.image_paths:
+            return
+        name = self._project.image_paths[self._project.current_image_idx].name
+        types = self._types_on(name)
+        self._canvas.set_legend(
+            [(t, self._defect_hex(t), n) for t, n in sorted(types.items(), key=lambda kv: -kv[1])])
 
     def _on_saved(self, msg: str):
         self._status_bar.showMessage(msg)
 
     def _on_save_state(self, ok: bool, error: str):
+        self._save_state_label.setText("Saved" if ok else "Unsaved")
         if ok:
             self._save_warning.hide()
         else:

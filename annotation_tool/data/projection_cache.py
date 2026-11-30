@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+import threading
 
 from annotation_tool.data.io import atomic_write_bytes
 from collections import OrderedDict
@@ -33,6 +34,11 @@ class ProjectionCache:
         self._cache_dir = project.image_dir / ".projection_cache"
         self._cache_dir.mkdir(exist_ok=True)
         self._memory: OrderedDict[str, tuple[dict, dict]] = OrderedDict()
+        # The bench projects the current photo while a pool prefetches its
+        # neighbours: one lock for the LRU, and one in-flight marker per photo
+        # so the same projection is never computed twice at once.
+        self._lock = threading.RLock()
+        self._inflight: dict[str, threading.Event] = {}
 
     def _stamp(self):
         """Snapshot of what changes which pixels a cached projection is valid
@@ -52,9 +58,12 @@ class ProjectionCache:
 
     def get(self, stem: str) -> tuple[dict, dict] | None:
         stamp = self._stamp()
-        if stem in self._memory:
-            self._memory.move_to_end(stem)
-            pixel_dict, delta_t_dict, cached_stamp = self._memory[stem]
+        with self._lock:
+            hit = self._memory.get(stem)
+            if hit is not None:
+                self._memory.move_to_end(stem)
+        if hit is not None:
+            pixel_dict, delta_t_dict, cached_stamp = hit
             return (pixel_dict, delta_t_dict) if cached_stamp == stamp else None
         disk_path = self._cache_dir / f"{stem}.pkl"
         if disk_path.exists():
@@ -88,10 +97,42 @@ class ProjectionCache:
             print(f"Projection cache write failed for {stem}: {exc}")
 
     def _put_memory(self, stem: str, pixel_dict: dict, delta_t_dict: dict, stamp: tuple):
-        self._memory[stem] = (pixel_dict, delta_t_dict, stamp)
-        self._memory.move_to_end(stem)
-        while len(self._memory) > _prefs.get("cache_size"):
-            self._memory.popitem(last=False)
+        with self._lock:
+            self._memory[stem] = (pixel_dict, delta_t_dict, stamp)
+            self._memory.move_to_end(stem)
+            while len(self._memory) > _prefs.get("cache_size"):
+                self._memory.popitem(last=False)
+
+    def is_cached(self, stem: str) -> bool:
+        """Cheap check (memory only) used to skip prefetching a photo twice."""
+        with self._lock:
+            hit = self._memory.get(stem)
+        return hit is not None and hit[2] == self._stamp()
+
+    def get_or_compute(self, image_path: Path) -> tuple[dict, dict]:
+        """The cached projection, else compute and cache it. Concurrent callers
+        for the same photo wait for the one computation instead of repeating it."""
+        stem = image_path.stem
+        while True:
+            hit = self.get(stem)
+            if hit is not None:
+                return hit
+            with self._lock:
+                ev = self._inflight.get(stem)
+                mine = ev is None
+                if mine:
+                    ev = self._inflight[stem] = threading.Event()
+            if not mine:
+                ev.wait()
+                continue  # the owner cached it (or failed: then we try ourselves)
+            try:
+                pixel_dict, delta_t_dict = self.compute(image_path)
+                self.put(stem, pixel_dict, delta_t_dict)
+                return pixel_dict, delta_t_dict
+            finally:
+                with self._lock:
+                    self._inflight.pop(stem, None)
+                ev.set()
 
     def compute(self, image_path: Path) -> tuple[dict, dict]:
         """Project all visible polygons for image_path. Returns (pixel_dict, delta_t_dict)."""

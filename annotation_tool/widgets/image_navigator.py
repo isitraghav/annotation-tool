@@ -46,7 +46,8 @@ class ImageNavigator(QWidget):
 
         self._annotated_label = QLabel("")
         self._annotated_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self._annotated_label.setMinimumWidth(120)
+        self._annotated_label.setMinimumWidth(200)
+        self._annotated_label.setToolTip("Enter marks the photo reviewed and moves on; Shift+Enter unmarks it")
         layout.addWidget(self._annotated_label)
 
         self._btn_toggle = QPushButton("Hide Polygons")
@@ -86,12 +87,14 @@ class ImageNavigator(QWidget):
         self._btn_toggle.setText("Hide Polygons" if visible else "Show Polygons")
         self._btn_toggle.blockSignals(False)
 
-    def set_state(self, current: int, total: int, filename: str = "", annotated: int = 0):
+    def set_state(self, current: int, total: int, filename: str = "", annotated: int = 0,
+                  reviewed: int = 0, is_reviewed: bool = False):
         self._current = current
         self._total = total
         self._counter_label.setText(f"{current + 1} / {total}")
-        self._filename_label.setText(filename)
-        self._annotated_label.setText(f"{annotated} annotated")
+        tick = "  ✓ reviewed" if is_reviewed else ""
+        self._filename_label.setText(f"{filename}{tick}")
+        self._annotated_label.setText(f"{annotated} annotated · {reviewed}/{total} reviewed")
         self._btn_prev.setEnabled(current > 0)
         self._btn_next.setEnabled(current < total - 1)
 

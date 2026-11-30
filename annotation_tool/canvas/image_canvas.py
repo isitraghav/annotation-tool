@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QPointF, QRectF, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QPointF, QRect, QRectF, QSize, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QPixmap, QColor, QBrush, QWheelEvent,
     QImage, QPen,
@@ -24,6 +24,7 @@ from PyQt5.QtGui import (
 from PyQt5.QtWidgets import (
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem,
     QGraphicsTextItem, QGraphicsItem, QGraphicsEllipseItem, QGraphicsLineItem,
+    QLabel, QRubberBand,
 )
 from PyQt5.QtGui import QPolygonF
 
@@ -41,6 +42,7 @@ class ImageCanvas(QGraphicsView):
         selection_cleared()                 — user clicked empty canvas area
         manual_polygon_drawn(coords)        — 4-point draw tool completed
         draw_mode_cancelled()               — Escape or explicit cancel in draw mode
+        multi_selection_changed(indices)    — rubber band / Shift+click changed the multi-selection
     """
 
     polygon_clicked = pyqtSignal(int)
@@ -48,6 +50,11 @@ class ImageCanvas(QGraphicsView):
     selection_cleared = pyqtSignal()
     manual_polygon_drawn = pyqtSignal(list)
     draw_mode_cancelled = pyqtSignal()
+    multi_selection_changed = pyqtSignal(list)
+
+    # A rubber band picks every outline it covers by at least this share of the
+    # outline's area (the platform bench uses the same 1%).
+    BAND_MIN_COVER = 0.01
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,6 +88,23 @@ class ImageCanvas(QGraphicsView):
         self._draw_mode = False
         self._draw_points: list[QPointF] = []
         self._draw_temp_items: list[QGraphicsItem] = []
+
+        # Rubber-band multi-select (left-drag on empty photo)
+        self._band = QRubberBand(QRubberBand.Rectangle, self.viewport())
+        self._band_origin = None
+        self._band_additive = False
+
+        # Showing the paired visual photo (T): outlines hidden, view kept
+        self._image_path: Path | None = None
+        self._showing_twin: Path | None = None
+
+        # Defect legend for the photo on screen (top-left overlay)
+        self._legend = QLabel(self.viewport())
+        self._legend.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._legend.setStyleSheet(
+            "QLabel { background: rgba(20,20,20,190); color: #eee; padding: 4px 6px;"
+            " border-radius: 4px; font-size: 11px; }")
+        self._legend.hide()
 
     # ── Public polygon management API ─────────────────────────────────────────
 
@@ -140,10 +164,31 @@ class ImageCanvas(QGraphicsView):
                 item.set_multi_selected(False)
         self._multi_selected_indices = []
 
+    def set_multi_selected(self, indices: list[int], additive: bool = False) -> None:
+        """Replace (or extend) the multi-selection and announce it."""
+        if not additive:
+            self.clear_multi_select()
+        if self._selected_shp_index is not None:
+            self.deselect()
+            self.selection_cleared.emit()
+        for idx in indices:
+            item = self._polygon_items.get(idx)
+            if item is not None and idx not in self._multi_selected_indices:
+                self._multi_selected_indices.append(idx)
+                item.set_multi_selected(True)
+        self.multi_selection_changed.emit(list(self._multi_selected_indices))
+
+    def visible_indices(self) -> list[int]:
+        return list(self._polygon_items)
+
     def toggle_markings(self):
         self._markings_visible = not self._markings_visible
+        self._sync_outline_visibility()
+
+    def _sync_outline_visibility(self):
+        show = self._markings_visible and self._showing_twin is None
         for item in self._polygon_items.values():
-            item.setVisible(self._markings_visible)
+            item.setVisible(show)
 
     # ── Image type ────────────────────────────────────────────────────────────
 
@@ -211,6 +256,8 @@ class ImageCanvas(QGraphicsView):
         """Display the image; clears all polygons. Call populate_polygons() after projection."""
         self._clear_all_polygons()
         self._user_zoomed = False
+        self._image_path = image_path
+        self._showing_twin = None
 
         pxmap = _load_pixmap(image_path, prefer_native=self._prefer_native_jpeg)
         if self._pixmap_item is None:
@@ -223,6 +270,53 @@ class ImageCanvas(QGraphicsView):
         self._scene.setSceneRect(QRectF(self._pixmap_item.boundingRect()))
         QTimer.singleShot(0, lambda: self.fitInView(self._pixmap_item, Qt.KeepAspectRatio))
         self._show_loading_text("Projecting polygons…")
+
+    def prefetch(self, paths: list[Path]) -> None:
+        """Decode these photos in the background so opening them is instant."""
+        prefetch_photos(paths, prefer_native=self._prefer_native_jpeg)
+
+    @property
+    def showing_twin(self) -> Path | None:
+        return self._showing_twin
+
+    def show_twin(self, twin: Path | None) -> None:
+        """Swap the photo for its paired visual image (outlines hidden: the two
+        cameras' frames differ), or back to the photo when ``twin`` is None.
+        The same part of the scene stays in view."""
+        if self._pixmap_item is None or self._image_path is None:
+            return
+        target = twin or self._image_path
+        # The visual JPEG is a plain JPEG; the thermal one may be a DJI R-JPEG.
+        native = self._prefer_native_jpeg if twin is None else True
+        px = _load_pixmap(target, prefer_native=native)
+        old = self._pixmap_item.pixmap().size()
+        self._pixmap_item.setPixmap(px)
+        self._showing_twin = twin
+        if px.size() != old:
+            sx = px.width() / max(1, old.width())
+            centre = self.mapToScene(self.viewport().rect().center())
+            self._scene.setSceneRect(QRectF(self._pixmap_item.boundingRect()))
+            if self._user_zoomed:
+                self.scale(1 / sx, 1 / sx)
+                self.centerOn(centre.x() * sx, centre.y() * sx)
+            else:
+                self.fitInView(self._pixmap_item, Qt.KeepAspectRatio)
+        self._sync_outline_visibility()
+
+    def set_legend(self, entries: list[tuple[str, str, int]]) -> None:
+        """[(defect, '#rrggbb', count)] for the photo on screen; empty hides it."""
+        if not entries:
+            self._legend.hide()
+            return
+        rows = "".join(
+            f"<div><span style='color:{c}'>&#9632;</span> {name} "
+            f"<span style='color:#999'>{n}</span></div>"
+            for name, c, n in entries)
+        self._legend.setText(rows)
+        self._legend.adjustSize()
+        self._legend.move(8, 8)
+        self._legend.show()
+        self._legend.raise_()
 
     def fit_view(self):
         if self._pixmap_item:
@@ -341,11 +435,28 @@ class ImageCanvas(QGraphicsView):
                 else:
                     self._multi_selected_indices.append(idx)
                     clicked_poly.set_multi_selected(True)
+                self.multi_selection_changed.emit(list(self._multi_selected_indices))
+                event.accept()
+                return
+
+            if clicked_poly is None:
+                # Empty photo: start a rubber band (a plain click still just
+                # clears the selection; the band only shows once dragged).
+                self._band_origin = event.pos()
+                self._band_additive = shift_held
+                self._band.setGeometry(QRect(event.pos(), QSize()))
+                if not shift_held:
+                    if self._multi_selected_indices:
+                        self.clear_multi_select()
+                        self.multi_selection_changed.emit([])
+                    self.deselect()
+                    self.selection_cleared.emit()
                 event.accept()
                 return
 
             if self._multi_selected_indices:
                 self.clear_multi_select()
+                self.multi_selection_changed.emit([])
 
             self.deselect()
 
@@ -361,6 +472,13 @@ class ImageCanvas(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._band_origin is not None:
+            rect = QRect(self._band_origin, event.pos()).normalized()
+            if rect.width() > 3 or rect.height() > 3:
+                self._band.setGeometry(rect)
+                self._band.show()
+            event.accept()
+            return
         if self._panning:
             delta = event.pos() - self._pan_start
             self._pan_start = event.pos()
@@ -371,6 +489,16 @@ class ImageCanvas(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._band_origin is not None:
+            self._band_origin = None
+            if self._band.isVisible():
+                self._band.hide()
+                scene_rect = self.mapToScene(self._band.geometry()).boundingRect()
+                picked = self._polygons_in(scene_rect)
+                if picked or not self._band_additive:
+                    self.set_multi_selected(picked, additive=self._band_additive)
+            event.accept()
+            return
         if event.button() in (Qt.MiddleButton, Qt.LeftButton) and self._panning:
             self._panning = False
             self.setCursor(Qt.ArrowCursor)
@@ -404,6 +532,31 @@ class ImageCanvas(QGraphicsView):
 
     # ── Private helpers ───────────────────────────────────────────────────────
 
+    def _polygons_in(self, scene_rect: QRectF) -> list[int]:
+        """Outlines the box covers by at least BAND_MIN_COVER of their own area."""
+        from shapely.geometry import Polygon as ShapelyPoly, box
+        if not self._markings_visible or self._showing_twin is not None:
+            return []
+        b = box(scene_rect.left(), scene_rect.top(), scene_rect.right(), scene_rect.bottom())
+        out = []
+        for idx, item in self._polygon_items.items():
+            qpoly = item.mapToScene(item.polygon())
+            if not qpoly.boundingRect().intersects(scene_rect):
+                continue
+            pts = [(p.x(), p.y()) for p in qpoly]
+            if len(pts) < 3:
+                continue
+            try:
+                poly = ShapelyPoly(pts)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                area = poly.area
+                if area > 0 and poly.intersection(b).area / area >= self.BAND_MIN_COVER:
+                    out.append(idx)
+            except Exception:
+                continue
+        return out
+
     def _clear_all_polygons(self):
         for item in self._polygon_items.values():
             self._scene.removeItem(item)
@@ -425,61 +578,117 @@ class ImageCanvas(QGraphicsView):
             self._loading_text = None
 
 
-# ── Pixmap cache ──────────────────────────────────────────────────────────────
+# ── Photo cache ───────────────────────────────────────────────────────────────
+#
+# Decoding is the slow part of switching photos. Two levels:
+#   - decoded QImages, filled ahead of time by a background pool for the photos
+#     around the current one (QImage, unlike QPixmap, is safe off the GUI thread);
+#   - a few QPixmaps for the photos actually shown.
 
-_pixmap_cache: dict[str, QPixmap] = {}
-_pixmap_order: list[str] = []
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+
 _PIXMAP_CACHE_SIZE = 3
+_QIMAGE_CACHE_SIZE = 8
+
+_pixmap_cache: "OrderedDict[str, QPixmap]" = OrderedDict()
+_qimage_cache: "OrderedDict[str, QImage]" = OrderedDict()
+_qimage_lock = threading.Lock()
+_decode_pool: ThreadPoolExecutor | None = None
+_decode_pending: set[str] = set()
+
+
+def _cache_key(image_path: Path, prefer_native: bool) -> str:
+    return f"{image_path}|{int(prefer_native)}"
 
 
 def _load_pixmap(image_path: Path, prefer_native: bool = False) -> QPixmap:
-    """Load image as QPixmap with a small LRU cache (3 entries).
-
-    prefer_native=True: use Qt's built-in JPEG decoder — ~3× faster, ~60% less
-    peak RAM. Good for large standard JPEGs (visual ortho).
-
-    prefer_native=False (default): run PIL first to strip DJI RJPEG proprietary
-    APP segments cleanly, then fall back to Qt native if PIL fails.
-    """
-    key = str(image_path)
-    if key in _pixmap_cache:
-        _pixmap_order.remove(key)
-        _pixmap_order.append(key)
-        return _pixmap_cache[key]
-
-    px = _decode_pixmap(image_path, prefer_native=prefer_native)
+    """The photo as a QPixmap: from the shown-photo cache, else from a decode the
+    read-ahead already did, else decoded now."""
+    key = _cache_key(image_path, prefer_native)
+    px = _pixmap_cache.get(key)
+    if px is not None:
+        _pixmap_cache.move_to_end(key)
+        return px
+    with _qimage_lock:
+        qimg = _qimage_cache.get(key)
+    if qimg is None:
+        qimg = _decode_qimage(image_path, prefer_native)
+    px = QPixmap.fromImage(qimg) if qimg is not None else _placeholder()
     _pixmap_cache[key] = px
-    _pixmap_order.append(key)
-    while len(_pixmap_order) > _PIXMAP_CACHE_SIZE:
-        _pixmap_cache.pop(_pixmap_order.pop(0), None)
+    while len(_pixmap_cache) > _PIXMAP_CACHE_SIZE:
+        _pixmap_cache.popitem(last=False)
     return px
 
 
-def _decode_pixmap(image_path: Path, prefer_native: bool = False) -> QPixmap:
+def prefetch_photos(paths: list[Path], prefer_native: bool = False) -> None:
+    """Decode these photos in the background (nearest first) so opening them is
+    instant. Decodes outside this window are dropped from the cache."""
+    global _decode_pool
+    if _decode_pool is None:
+        _decode_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="photo-decode")
+    keys = [_cache_key(p, prefer_native) for p in paths]
+    keep = set(keys)
+    with _qimage_lock:
+        for k in [k for k in _qimage_cache if k not in keep]:
+            del _qimage_cache[k]
+        todo = [(p, k) for p, k in zip(paths, keys)
+                if k not in _qimage_cache and k not in _decode_pending and k not in _pixmap_cache]
+        _decode_pending.update(k for _, k in todo)
+
+    def job(path: Path, key: str):
+        try:
+            img = _decode_qimage(path, prefer_native)
+            if img is not None:
+                with _qimage_lock:
+                    _qimage_cache[key] = img
+                    while len(_qimage_cache) > _QIMAGE_CACHE_SIZE:
+                        _qimage_cache.popitem(last=False)
+        finally:
+            with _qimage_lock:
+                _decode_pending.discard(key)
+
+    for path, key in todo:
+        _decode_pool.submit(job, path, key)
+
+
+def _placeholder() -> QPixmap:
+    placeholder = QPixmap(640, 480)
+    placeholder.fill(QColor(80, 20, 20))
+    return placeholder
+
+
+def _decode_qimage(image_path: Path, prefer_native: bool = False) -> QImage | None:
+    """Decode to a QImage. Thread-safe.
+
+    prefer_native=True: Qt's own JPEG decoder - fast and lean for large standard
+    JPEGs (visual ortho). Otherwise PIL first: it reads DJI R-JPEGs whose
+    proprietary APP segments trip Qt. PIL's pixels go straight into the QImage;
+    this used to re-encode them as a quality-95 JPEG for Qt to decode again,
+    which cost a second decode plus an encode on every photo switch and
+    softened the image.
+    """
     if prefer_native:
         qimg = QImage(str(image_path))
         if not qimg.isNull():
-            return QPixmap.fromImage(qimg)
+            return qimg
 
     try:
         from PIL import Image
-        import io as _io
-        pil_img = Image.open(image_path).convert("RGB")
-        buf = _io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=95, subsampling=0)
-        buf.seek(0)
-        qimg = QImage()
-        qimg.loadFromData(buf.read(), "JPEG")
+        with Image.open(image_path) as im:
+            rgb = im.convert("RGB")
+        w, h = rgb.size
+        data = rgb.tobytes("raw", "RGB")
+        # copy(): the QImage must own its pixels once `data` goes away.
+        qimg = QImage(data, w, h, 3 * w, QImage.Format_RGB888).copy()
         if not qimg.isNull():
-            return QPixmap.fromImage(qimg)
+            return qimg
     except Exception:
         pass
 
     if not prefer_native:
         qimg = QImage(str(image_path))
         if not qimg.isNull():
-            return QPixmap.fromImage(qimg)
-
-    placeholder = QPixmap(640, 480)
-    placeholder.fill(QColor(80, 20, 20))
-    return placeholder
+            return qimg
+    return None

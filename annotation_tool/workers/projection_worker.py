@@ -61,8 +61,53 @@ class ProjectionWorker(QThread):
                     except Exception as e:
                         print(f"delta_t retry failed for {stem}: {e}")
             else:
-                pixel_dict, delta_t_dict = self._cache.compute(self._image_path)
-                self._cache.put(stem, pixel_dict, delta_t_dict)
+                pixel_dict, delta_t_dict = self._cache.get_or_compute(self._image_path)
             self.finished.emit(stem, pixel_dict, delta_t_dict)
         except Exception as e:
             self.error.emit(stem, str(e))
+
+
+class ProjectionPrefetcher:
+    """Projects the photos around the current one in the background, nearest
+    first, so stepping through a folder rarely waits on a projection.
+
+    One daemon thread works through the latest window; navigating replaces the
+    queue (the photo it is busy with finishes and is cached). The cache's
+    in-flight markers make it safe to race the on-screen ProjectionWorker for the
+    same photo: whichever starts second just waits for the first.
+    """
+
+    def __init__(self, cache: ProjectionCache):
+        import threading
+        self._cache = cache
+        self._queue: list[Path] = []
+        self._cv = threading.Condition()
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name="projection-prefetch", daemon=True)
+        self._thread.start()
+
+    def set_window(self, paths: list[Path]) -> None:
+        """Replace the queue with ``paths`` (already nearest-first)."""
+        with self._cv:
+            self._queue = [p for p in paths if not self._cache.is_cached(p.stem)]
+            self._cv.notify()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        with self._cv:
+            self._stopped = True
+            self._queue = []
+            self._cv.notify()
+        self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while True:
+            with self._cv:
+                while not self._queue and not self._stopped:
+                    self._cv.wait()
+                if self._stopped:
+                    return
+                path = self._queue.pop(0)
+            try:
+                self._cache.get_or_compute(path)
+            except Exception as e:  # noqa: BLE001 - a prefetch miss only costs time later
+                print(f"prefetch projection failed for {path.name}: {e}")

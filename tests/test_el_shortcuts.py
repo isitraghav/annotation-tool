@@ -18,18 +18,18 @@ def test_el_shortcuts() -> None:
     assert "Q" not in d.SHORTCUT_KEYS
     assert len({r[2] for r in el}) == len(el), "duplicate default keys"
     # every defect has a default key, and it is the one the registry declares
-    for i, (defect, key) in enumerate(zip(d.DEFECT_TYPES, d.SHORTCUT_KEYS)):
-        assert DEFAULTS[f"shortcut_el_defect_{i}"] == key, defect
+    for defect, key in zip(d.DEFECT_TYPES, d.SHORTCUT_KEYS):
+        assert DEFAULTS[f"shortcut_{d.action_id(defect)}"] == key, defect
 
-    old = prefs.get("shortcut_el_defect_0")
+    old = prefs.get(f"shortcut_{d.action_id(first)}")
     try:
-        prefs.set("shortcut_el_defect_0", "Z")
+        prefs.set(f"shortcut_{d.action_id(first)}", "Z")
         assert d.shortcuts()["Z"] == first
         assert d.defect_shortcut()[first] == "Z"
-        prefs.set("shortcut_el_defect_0", "")
+        prefs.set(f"shortcut_{d.action_id(first)}", "")
         assert first not in d.defect_shortcut()   # unbound, not crashed
     finally:
-        prefs.set("shortcut_el_defect_0", old)
+        prefs.set(f"shortcut_{d.action_id(first)}", old)
     print("ok")
 
 

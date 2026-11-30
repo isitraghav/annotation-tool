@@ -1,8 +1,8 @@
-"""Left sidebar: scrollable image list with thumbnails and annotation counts."""
+"""Left sidebar: scrollable image list with thumbnails, annotation counts,
+review ticks and per-photo defect colours, filterable by name and status."""
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
 
 import concurrent.futures
@@ -10,8 +10,8 @@ import concurrent.futures
 from PyQt5.QtCore import Qt, QSize, pyqtSignal, QThread, QMutex, QEvent
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QAbstractItemView, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QAbstractItemView, QLineEdit, QComboBox,
 )
 
 PANEL_W   = 200
@@ -20,15 +20,22 @@ THUMB_H   = 152   # 190 * 512/640 — maintains thermal 5:4 aspect ratio
 ITEM_H    = THUMB_H + 22   # thumb + name label + spacing
 
 
-def _load_thumb(idx: int, path: Path) -> tuple[int, bytes] | None:
-    """Load thumbnail in worker thread; returns (idx, png_bytes) or None."""
+def _load_thumb(idx: int, path: Path) -> tuple[int, QImage] | None:
+    """Load a thumbnail in a worker thread; returns (idx, QImage) or None.
+
+    draft() lets the JPEG decoder scale down while decoding (1/2..1/8), so a
+    4000 px visual photo is never decoded at full size for a 190 px tile. The
+    pixels go straight into a QImage (thread-safe); a QPixmap may only be made
+    on the GUI thread, so the conversion happens in the slot."""
     try:
         from PIL import Image
-        pil = Image.open(path).convert("RGB")
-        pil.thumbnail((THUMB_W, THUMB_H), Image.LANCZOS)
-        buf = io.BytesIO()
-        pil.save(buf, format="PNG")
-        return idx, buf.getvalue()
+        with Image.open(path) as pil:
+            pil.draft("RGB", (THUMB_W * 2, THUMB_H * 2))
+            pil = pil.convert("RGB")
+        pil.thumbnail((THUMB_W, THUMB_H), Image.BILINEAR)
+        w, h = pil.size
+        qimg = QImage(pil.tobytes("raw", "RGB"), w, h, 3 * w, QImage.Format_RGB888).copy()
+        return (idx, qimg) if not qimg.isNull() else None
     except Exception:
         return None
 
@@ -36,7 +43,7 @@ def _load_thumb(idx: int, path: Path) -> tuple[int, bytes] | None:
 class ThumbnailLoader(QThread):
     """Background thread pool that loads image thumbnails and emits them."""
 
-    thumbnail_ready = pyqtSignal(int, QPixmap)
+    thumbnail_ready = pyqtSignal(int, QImage)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -66,11 +73,7 @@ class ThumbnailLoader(QThread):
                     del futures[f]
                     result = f.result()
                     if result:
-                        idx, png_bytes = result
-                        qimg = QImage()
-                        qimg.loadFromData(png_bytes, "PNG")
-                        px = QPixmap.fromImage(qimg)
-                        self.thumbnail_ready.emit(idx, px)
+                        self.thumbnail_ready.emit(*result)
                 if not batch and not done:
                     self.msleep(30)
             # Drain remaining futures cleanly before thread exits
@@ -111,6 +114,7 @@ class _ImageItemWidget(QWidget):
         layout.setSpacing(2)
 
         self._name_lbl = QLabel(name)
+        self._name_lbl.setTextFormat(Qt.RichText)
         self._name_lbl.setAlignment(Qt.AlignCenter)
         self._name_lbl.setStyleSheet("font-size: 10px; color: #ccc;")
         self._name_lbl.setFixedHeight(16)
@@ -129,11 +133,16 @@ class _ImageItemWidget(QWidget):
         h = self._thumb_lbl.height() or THUMB_H
         self._thumb_lbl.setPixmap(px.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
+    def set_state(self, count: int, reviewed: bool, colors: list[str]):
+        """Name line: a tick once reviewed, the mark count, and a dot per defect
+        type on the photo (in that defect's colour, at most six)."""
+        tick = "<span style='color:#4caf50'>&#10003;</span> " if reviewed else ""
+        cnt = f" <span style='color:#ffb74d'>[{count}]</span>" if count else ""
+        dots = "".join(f"<span style='color:{c}'>&#9679;</span>" for c in colors[:6])
+        self._name_lbl.setText(f"{tick}{self._name}{cnt} {dots}".strip())
+
     def set_count(self, count: int):
-        if count:
-            self._name_lbl.setText(f"{self._name}  [{count}]")
-        else:
-            self._name_lbl.setText(self._name)
+        self.set_state(count, False, [])
 
 
 class ImageListPanel(QWidget):
@@ -146,6 +155,7 @@ class ImageListPanel(QWidget):
         self.setMinimumWidth(150)
         self._image_paths: list[Path] = []
         self._annotation_counts: dict[int, int] = {}
+        self._reviewed: set[int] = set()
         self._item_widgets: list[_ImageItemWidget] = []
 
         layout = QVBoxLayout(self)
@@ -162,7 +172,20 @@ class ImageListPanel(QWidget):
         self._search.setClearButtonEnabled(True)
         self._search.setStyleSheet("padding: 3px; margin: 3px; font-size: 11px;")
         self._search.textChanged.connect(self._apply_filter)
-        layout.addWidget(self._search)
+
+        self._status = QComboBox()
+        self._status.addItems(["All", "To do", "Annotated", "Reviewed"])
+        self._status.setToolTip("To do = not reviewed yet (Enter marks a photo reviewed)")
+        self._status.setStyleSheet("margin: 0 3px 3px 3px; font-size: 11px;")
+        self._status.currentIndexChanged.connect(lambda _i: self._apply_filter(self._search.text()))
+        self._progress = QLabel("")
+        self._progress.setStyleSheet("font-size: 10px; color: #aaa; padding: 0 4px 3px 4px;")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self._search, 1)
+        layout.addLayout(row)
+        layout.addWidget(self._status)
+        layout.addWidget(self._progress)
 
         self._list = _SmoothList()
         self._list.setSpacing(2)
@@ -178,6 +201,7 @@ class ImageListPanel(QWidget):
     def set_images(self, image_paths: list[Path]):
         self._image_paths = list(image_paths)
         self._annotation_counts.clear()
+        self._reviewed.clear()
         self._item_widgets.clear()
         self._list.clear()
 
@@ -198,10 +222,50 @@ class ImageListPanel(QWidget):
     def _apply_filter(self, text: str):
         """Hide non-matching rows. Rows stay in place so row index == image index."""
         q = text.strip().lower()
+        mode = self._status.currentText() if hasattr(self, "_status") else "All"
         for i, p in enumerate(self._image_paths):
             item = self._list.item(i)
-            if item:
-                item.setHidden(bool(q) and q not in p.name.lower())
+            if not item:
+                continue
+            hide = bool(q) and q not in p.name.lower()
+            if not hide and mode != "All":
+                done = i in self._reviewed
+                n = self._annotation_counts.get(i, 0)
+                hide = not ((mode == "To do" and not done)
+                            or (mode == "Annotated" and n > 0)
+                            or (mode == "Reviewed" and done))
+            item.setHidden(hide)
+        self._update_progress()
+
+    def _update_progress(self):
+        total = len(self._image_paths)
+        if not total:
+            self._progress.setText("")
+            return
+        marked = sum(1 for n in self._annotation_counts.values() if n)
+        self._progress.setText(
+            f"{len(self._reviewed)}/{total} reviewed · {marked} with marks")
+
+    def set_image_state(self, idx: int, count: int, reviewed: bool, colors: list[str]):
+        """Count, review tick and defect colours for one photo's row."""
+        if not (0 <= idx < len(self._item_widgets)):
+            return
+        changed = (self._annotation_counts.get(idx, 0) != count) or ((idx in self._reviewed) != reviewed)
+        self._annotation_counts[idx] = count
+        (self._reviewed.add if reviewed else self._reviewed.discard)(idx)
+        self._item_widgets[idx].set_state(count, reviewed, colors)
+        if changed:
+            self._apply_filter(self._search.text())
+
+    def next_in_filter(self, idx: int, step: int = 1) -> int | None:
+        """The next photo the current filter shows, from idx in direction step."""
+        i = idx + step
+        while 0 <= i < self._list.count():
+            item = self._list.item(i)
+            if item is not None and not item.isHidden():
+                return i
+            i += step
+        return None
 
     def set_current(self, idx: int):
         if 0 <= idx < self._list.count():
@@ -211,18 +275,16 @@ class ImageListPanel(QWidget):
                 self._list.scrollToItem(item)
 
     def update_annotation_count(self, idx: int, count: int):
-        self._annotation_counts[idx] = count
-        if 0 <= idx < len(self._item_widgets):
-            self._item_widgets[idx].set_count(count)
+        self.set_image_state(idx, count, idx in self._reviewed, [])
 
     def _on_item_clicked(self, item: QListWidgetItem):
         idx = item.data(Qt.UserRole)
         if idx is not None:
             self.navigate.emit(idx)
 
-    def _on_thumbnail_ready(self, idx: int, px: QPixmap):
+    def _on_thumbnail_ready(self, idx: int, img: QImage):
         if 0 <= idx < len(self._item_widgets):
-            self._item_widgets[idx].set_pixmap(px)
+            self._item_widgets[idx].set_pixmap(QPixmap.fromImage(img))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

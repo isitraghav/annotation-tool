@@ -149,6 +149,9 @@ class ProjectState:
     # Human corrections of AI-scan mistakes, keyed by "image_name::shp_index".
     # See SessionManager._record_feedback / TrainingExporter for consumers.
     feedback: dict = field(default_factory=dict)
+    # Image names a human has signed off ("reviewed", Enter on the bench) -
+    # including photos that needed no marks, which annotations alone can't show.
+    reviewed: set = field(default_factory=set)
 
     drone_model: str = "M3T"
     image_type: str = "thermal"  # "thermal" or "visual"

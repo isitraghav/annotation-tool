@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import threading
 from dataclasses import dataclass
@@ -32,6 +34,9 @@ class HistoryEntry:
     shp_index: int
     before: Optional[AnnotationRecord]
     after: Optional[AnnotationRecord]
+    # Entries sharing a group id are one user action (an AI scan, a merge, a
+    # defect key on a multi-selection) and undo/redo together.
+    group: Optional[int] = None
 
 
 class SessionManager(QObject):
@@ -49,6 +54,8 @@ class SessionManager(QObject):
         self._undo_stack: list[HistoryEntry] = []
         self._redo_stack: list[HistoryEntry] = []
         self._dirty = False
+        self._group_ids = itertools.count(1)
+        self._open_group: Optional[int] = None
 
         # Fast save: JSON + CSV only
         self._fast_save_timer = QTimer(self)
@@ -89,6 +96,8 @@ class SessionManager(QObject):
         """
         if record_feedback:
             self._maybe_record_feedback(entry)
+        if entry.group is None:
+            entry.group = self._open_group
 
         # Apply the 'after' state to project annotations
         if entry.after is None:
@@ -98,41 +107,86 @@ class SessionManager(QObject):
 
         self._undo_stack.append(entry)
         self._redo_stack.clear()
-        if len(self._undo_stack) > _prefs.get("undo_depth"):
-            self._undo_stack.pop(0)
+        self._trim_undo()
         self._image_dirty_indices.add(entry.shp_index)
         self.mark_dirty()
         self.changed.emit()
+
+    @contextlib.contextmanager
+    def group(self):
+        """Every push inside the block is one undo step. Nested blocks join the outer one."""
+        if self._open_group is not None:
+            yield self._open_group
+            return
+        self._open_group = next(self._group_ids)
+        try:
+            yield self._open_group
+        finally:
+            self._open_group = None
+
+    def _trim_undo(self):
+        # Depth counts user actions (groups), and a group is never cut in half.
+        depth = _prefs.get("undo_depth")
+        while self._undo_stack and self._steps(self._undo_stack) > depth:
+            first = self._undo_stack[0].group
+            self._undo_stack.pop(0)
+            while first is not None and self._undo_stack and self._undo_stack[0].group == first:
+                self._undo_stack.pop(0)
+
+    @staticmethod
+    def _steps(stack: list[HistoryEntry]) -> int:
+        n, prev = 0, object()
+        for e in stack:
+            if e.group is None or e.group != prev:
+                n += 1
+            prev = e.group
+        return n
+
+    def _apply(self, entry: HistoryEntry, rec: Optional[AnnotationRecord]):
+        if rec is None:
+            self._project.annotations.pop(entry.shp_index, None)
+        else:
+            self._project.annotations[entry.shp_index] = rec
+        self._image_dirty_indices.add(entry.shp_index)
+
+    def undo_step(self) -> list[HistoryEntry]:
+        """Undo the last user action (a whole group). Returns its entries, newest first."""
+        if not self._undo_stack:
+            return []
+        out = [self._undo_stack.pop()]
+        g = out[0].group
+        while g is not None and self._undo_stack and self._undo_stack[-1].group == g:
+            out.append(self._undo_stack.pop())
+        for e in out:  # newest first, so the oldest 'before' wins
+            self._apply(e, e.before)
+        self._redo_stack.extend(out)
+        self.mark_dirty()
+        self.changed.emit()
+        return out
+
+    def redo_step(self) -> list[HistoryEntry]:
+        """Redo the last undone user action. Returns its entries, oldest first."""
+        if not self._redo_stack:
+            return []
+        out = [self._redo_stack.pop()]
+        g = out[0].group
+        while g is not None and self._redo_stack and self._redo_stack[-1].group == g:
+            out.append(self._redo_stack.pop())
+        for e in out:
+            self._apply(e, e.after)
+        self._undo_stack.extend(out)
+        self.mark_dirty()
+        self.changed.emit()
+        return out
 
     def undo(self) -> Optional[HistoryEntry]:
-        if not self._undo_stack:
-            return None
-        entry = self._undo_stack.pop()
-        self._redo_stack.append(entry)
-        # Restore 'before' state
-        if entry.before is None:
-            self._project.annotations.pop(entry.shp_index, None)
-        else:
-            self._project.annotations[entry.shp_index] = entry.before
-        self._image_dirty_indices.add(entry.shp_index)
-        self.mark_dirty()
-        self.changed.emit()
-        return entry
+        """Undo one user action; returns its first entry (kept for older callers)."""
+        out = self.undo_step()
+        return out[-1] if out else None
 
     def redo(self) -> Optional[HistoryEntry]:
-        if not self._redo_stack:
-            return None
-        entry = self._redo_stack.pop()
-        self._undo_stack.append(entry)
-        # Re-apply 'after' state
-        if entry.after is None:
-            self._project.annotations.pop(entry.shp_index, None)
-        else:
-            self._project.annotations[entry.shp_index] = entry.after
-        self._image_dirty_indices.add(entry.shp_index)
-        self.mark_dirty()
-        self.changed.emit()
-        return entry
+        out = self.redo_step()
+        return out[0] if out else None
 
     def can_undo(self) -> bool:
         return bool(self._undo_stack)
@@ -260,6 +314,7 @@ class SessionManager(QObject):
                 annotations[rec.shp_index] = rec
             self._project.annotations = annotations
             self._project.feedback = data.get("feedback", {})
+            self._project.reviewed = set(data.get("reviewed", []))
             self._project.current_image_idx = int(data.get("last_image_idx", 0))
             self._undo_stack.clear()
             self._redo_stack.clear()
@@ -350,6 +405,16 @@ class SessionManager(QObject):
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def set_reviewed(self, image_name: str, reviewed: bool = True) -> bool:
+        """Mark/unmark one photo as reviewed. Returns True if that changed anything."""
+        have = image_name in self._project.reviewed
+        if have == reviewed:
+            return False
+        (self._project.reviewed.add if reviewed else self._project.reviewed.discard)(image_name)
+        self.mark_dirty()
+        self.changed.emit()
+        return True
 
     def mark_dirty(self):
         self._dirty = True
@@ -442,5 +507,6 @@ class SessionManager(QObject):
                 for k, v in self._project.annotations.items()
             },
             "feedback": self._project.feedback,
+            "reviewed": sorted(self._project.reviewed),
         }
         atomic_write_json(self._project.session_file, data)

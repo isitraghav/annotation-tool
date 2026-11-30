@@ -259,17 +259,18 @@ class PolygonController:
 
         shp_idx = self._next_id()
 
-        # Remove originals from canvas and push undo entries
-        for orig_idx in multi:
-            if orig_idx in self._project.annotations:
-                before = self._project.annotations[orig_idx]
-                self._session.push(
-                    HistoryEntry(shp_index=orig_idx, before=before, after=None),
-                    record_feedback=False,
-                )
-            self._canvas.remove_polygon(orig_idx)
-            pixel_dict.pop(orig_idx, None)
-            delta_t_dict.pop(orig_idx, None)
+        # Remove originals from canvas and push undo entries (one undo step)
+        with self._session.group():
+            for orig_idx in multi:
+                if orig_idx in self._project.annotations:
+                    before = self._project.annotations[orig_idx]
+                    self._session.push(
+                        HistoryEntry(shp_index=orig_idx, before=before, after=None),
+                        record_feedback=False,
+                    )
+                self._canvas.remove_polygon(orig_idx)
+                pixel_dict.pop(orig_idx, None)
+                delta_t_dict.pop(orig_idx, None)
 
         self._canvas.clear_multi_select()
 
@@ -487,30 +488,98 @@ class PolygonController:
 
         date_str, time_str = extract_exif_datetime(img_path)
         created = 0
-        for shp_idx, (anomaly, _conf) in predictions.items():
-            rack, panel, module, row_v, col_v = self._shapefile_meta(shp_idx)
-            lon, lat = centroids[shp_idx][1]
+        # Through the history, as one step: Ctrl+Z takes a whole scan back, and the
+        # session marks each new record for the annotated-image export.
+        with self._session.group():
+            for shp_idx, (anomaly, _conf) in predictions.items():
+                rack, panel, module, row_v, col_v = self._shapefile_meta(shp_idx)
+                lon, lat = centroids[shp_idx][1]
 
-            self._project.annotations[shp_idx] = AnnotationRecord(
-                shp_index=shp_idx,
-                anomaly=anomaly,
-                rack=rack, panel=panel, module=module, row=row_v, col=col_v,
-                image_name=img_path.name,
-                date=date_str,
-                time=time_str,
-                delta_t=delta_t_dict.get(shp_idx),
-                longitude=lon,
-                latitude=lat,
-                block="",
-                panel_id_full="",
-                pixel_coords=candidates[shp_idx],
-                source="ai",
-                cluster_id=cluster_ids.get(shp_idx),
-            )
-            self._canvas.update_polygon_state(shp_idx, anomaly)
-            created += 1
+                rec = AnnotationRecord(
+                    shp_index=shp_idx,
+                    anomaly=anomaly,
+                    rack=rack, panel=panel, module=module, row=row_v, col=col_v,
+                    image_name=img_path.name,
+                    date=date_str,
+                    time=time_str,
+                    delta_t=delta_t_dict.get(shp_idx),
+                    longitude=lon,
+                    latitude=lat,
+                    block="",
+                    panel_id_full="",
+                    pixel_coords=candidates[shp_idx],
+                    source="ai",
+                    cluster_id=cluster_ids.get(shp_idx),
+                )
+                self._session.push(
+                    HistoryEntry(shp_index=shp_idx, before=None, after=rec),
+                    record_feedback=False,
+                )
+                self._canvas.update_polygon_state(shp_idx, anomaly)
+                created += 1
 
         return created, ""
+
+    # ── Multi-selection: one defect / clear for every selected outline ───────
+
+    def annotate_many(
+        self, indices: list[int], anomaly: str, pixel_dict: dict, delta_t_dict: dict,
+    ) -> int:
+        """Mark every outline in ``indices`` as ``anomaly``, as one undo step.
+
+        An existing record keeps its own properties (only the defect changes; an
+        AI record that changes defect becomes "ai_corrected", as in the panel).
+        A new one is filled from the shapefile row, EXIF and ΔT like a scan's.
+        Returns how many records were written.
+        """
+        import dataclasses
+        img_path = self._current_image_path()
+        date_str, time_str = extract_exif_datetime(img_path)
+        n = 0
+        with self._session.group():
+            for idx in indices:
+                coords = pixel_dict.get(idx)
+                if not coords or len(coords) < 3:
+                    continue
+                before = self._project.annotations.get(idx)
+                if before is not None:
+                    if before.anomaly == anomaly:
+                        continue
+                    source = before.source
+                    if source in ("ai", "ai_corrected"):
+                        source = "ai_corrected"
+                    rec = dataclasses.replace(before, anomaly=anomaly, source=source,
+                                              image_name=img_path.name)
+                else:
+                    rack = panel = module = row_v = col_v = ""
+                    lon = lat = 0.0
+                    if idx < MANUAL_POLYGON_BASE:
+                        rack, panel, module, row_v, col_v = self._shapefile_meta(idx)
+                        lon, lat = self._shapefile_centroid(idx)
+                    rec = AnnotationRecord(
+                        shp_index=idx, anomaly=anomaly,
+                        rack=rack, panel=panel, module=module, row=row_v, col=col_v,
+                        image_name=img_path.name, date=date_str, time=time_str,
+                        delta_t=delta_t_dict.get(idx), longitude=lon, latitude=lat,
+                        pixel_coords=coords,
+                    )
+                self._session.push(HistoryEntry(shp_index=idx, before=before, after=rec))
+                self._canvas.update_polygon_state(idx, anomaly)
+                n += 1
+        return n
+
+    def clear_many(self, indices: list[int]) -> int:
+        """Remove the annotations of every outline in ``indices``, as one undo step."""
+        n = 0
+        with self._session.group():
+            for idx in indices:
+                before = self._project.annotations.get(idx)
+                if before is None:
+                    continue
+                self._session.push(HistoryEntry(shp_index=idx, before=before, after=None))
+                self._canvas.update_polygon_state(idx, None)
+                n += 1
+        return n
 
     def _shapefile_meta(self, shp_idx: int) -> tuple[str, str, str, str, str]:
         """Pull (rack, panel, module, row, col) from the shapefile row."""
