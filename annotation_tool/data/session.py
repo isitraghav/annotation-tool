@@ -416,6 +416,26 @@ class SessionManager(QObject):
         self.changed.emit()
         return True
 
+    def backfill_delta_t(self, values: dict[int, float]) -> None:
+        """Write ΔT recovered for records that were saved without one.
+
+        Not an undo step: it repairs data rather than recording an operator's
+        choice, and undoing it would only bring the hole back. The record is
+        updated in place, so history entries that hold it keep the value too.
+
+        It only flags the session unsaved; the caller saves once when the run
+        is over (see DeltaTBackfill). Restarting the 500 ms debounce on every
+        photo of a long run would keep postponing the save of the operator's
+        own edits, and saving on every photo would rewrite the whole report
+        hundreds of times. Closing the app still flushes it, via _dirty.
+        """
+        for idx, value in values.items():
+            rec = self._project.annotations.get(idx)
+            if rec is not None:
+                rec.delta_t = value
+        if values:
+            self._dirty = True
+
     def mark_dirty(self):
         self._dirty = True
         # Explicit intervals: a failed save restarts the fast timer with the

@@ -228,6 +228,25 @@ _DELTA_T_RES_LOGGED = False
 _EMPTY_MASK_LOGGED = False
 
 
+def _dji_thermal():
+    """The repo-root ``dji_thermal`` wrapper (it is not inside the package)."""
+    import sys
+    ROOT = Path(__file__).parents[2]
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import dji_thermal
+    return dji_thermal
+
+
+def sdk_available() -> bool:
+    """True if the DJI Thermal SDK loaded, i.e. ΔT can be read at all. The
+    library is loaded once, at import, so the answer holds for the session."""
+    try:
+        return _dji_thermal().libdirp is not None
+    except Exception:  # noqa: BLE001 - no wrapper means no SDK
+        return False
+
+
 def _compute_delta_t(image_path: Path, pixel_dict: dict, delta_t_dict: dict,
                      drone_model: str = "M3T",
                      intr_wh: tuple[int, int] | None = None):
@@ -241,13 +260,7 @@ def _compute_delta_t(image_path: Path, pixel_dict: dict, delta_t_dict: dict,
     different from the thermal array resolution, pixel coords are uniformly
     rescaled into thermal space first.
     """
-    import sys
-    ROOT = Path(__file__).parents[2]
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    from dji_thermal import get_thermal_array
-
-    thermal = get_thermal_array(str(image_path), drone_model)
+    thermal = _dji_thermal().get_thermal_array(str(image_path), drone_model)
     H, W = thermal.shape
 
     import math

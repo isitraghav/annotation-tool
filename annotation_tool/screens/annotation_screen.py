@@ -33,6 +33,7 @@ from annotation_tool.widgets.annotation_panel import AnnotationPanel
 from annotation_tool.widgets.image_navigator import ImageNavigator
 from annotation_tool.widgets.image_list_panel import ImageListPanel
 from annotation_tool.workers.projection_worker import ProjectionWorker, ProjectionPrefetcher
+from annotation_tool.workers.delta_t_backfill import DeltaTBackfill
 from annotation_tool.canvas import polygon_style
 
 # Read-ahead around the current photo (projection + decode), nearest first.
@@ -103,10 +104,20 @@ class AnnotationScreen(QWidget):
 
         self._session.changed.connect(self._on_session_changed)
 
+        # Faults saved without ΔT (SDK not loaded at the time, photo failed to
+        # decode) get it recalculated in the background. Any change to the
+        # annotations re-checks, and resuming a session is one of those.
+        self._delta_t_backfill = DeltaTBackfill(project, self._cache, self._session, parent=self)
+        self._delta_t_backfill.progress.connect(self._on_backfill_progress)
+        self._delta_t_backfill.filled.connect(self._on_backfill_filled)
+        self._delta_t_backfill.pass_done.connect(self._on_backfill_done)
+        self._session.changed.connect(self._delta_t_backfill.request)
+
         if project.image_paths:
             self._image_list.set_images(project.image_paths)
             self._refresh_all_list_states()
             self._navigate_to(project.current_image_idx)
+        self._delta_t_backfill.request()
 
     # ── Public ────────────────────────────────────────────────────────────────
 
@@ -184,6 +195,11 @@ class AnnotationScreen(QWidget):
         self._save_state_label = QLabel("")
         self._save_state_label.setStyleSheet("padding: 0 8px; color: #aaa;")
         self._status_bar.addPermanentWidget(self._save_state_label)
+        # Progress of the background ΔT recalculation; hidden when idle.
+        self._backfill_label = QLabel("")
+        self._backfill_label.setStyleSheet("padding: 0 8px; color: #aaa;")
+        self._backfill_label.hide()
+        self._status_bar.addPermanentWidget(self._backfill_label)
         layout.addWidget(self._status_bar)
         self._status_bar.showMessage("Ready. Click a panel polygon to annotate.")
 
@@ -371,6 +387,7 @@ class AnnotationScreen(QWidget):
 
         Prevents Qt's "QThread: Destroyed while thread is still running" on exit.
         """
+        self._delta_t_backfill.stop()
         self._prefetcher.stop()
         for w in [self._worker, *self._retired_workers]:
             if w and w.isRunning():
@@ -503,6 +520,7 @@ class AnnotationScreen(QWidget):
                 rec.delta_t = self._current_delta_t_dict.get(shp_idx, rec.delta_t)
             self._project.annotations[shp_idx] = rec
             self._session.mark_dirty()
+            self._delta_t_backfill.request()  # in case the recompute above failed
 
         if self._canvas.get_selected_shp_index() == shp_idx:
             self._on_polygon_clicked(shp_idx)
@@ -825,6 +843,31 @@ class AnnotationScreen(QWidget):
 
     def _on_saved(self, msg: str):
         self._status_bar.showMessage(msg)
+
+    # ── Background ΔT recalculation ───────────────────────────────────────────
+
+    def _on_backfill_progress(self, done: int, total: int):
+        self._backfill_label.setText(f"Recalculating ΔT: {done}/{total} photo(s)")
+        self._backfill_label.show()
+
+    def _on_backfill_filled(self, image_name: str, values: dict):
+        self._save_state_label.setText("Unsaved")
+        if not self._project.image_paths:
+            return
+        current = self._project.image_paths[self._project.current_image_idx]
+        if image_name != current.name:
+            return
+        sel = self._panel.selected_shp_index
+        if sel in values:
+            self._panel.update_delta_t(values[sel])
+
+    def _on_backfill_done(self, filled: int, left: int):
+        self._backfill_label.hide()
+        if filled:
+            msg = f"ΔT recalculated for {filled} fault(s)."
+            if left:
+                msg += f" {left} still without ΔT (photo missing or panel outside the thermal frame)."
+            self._status_bar.showMessage(msg)
 
     def _on_save_state(self, ok: bool, error: str):
         self._save_state_label.setText("Saved" if ok else "Unsaved")
