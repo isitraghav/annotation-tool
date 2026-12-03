@@ -35,9 +35,14 @@ folder1/
 *.cpg
 *.csv
 
-# Not published: DJI's SDK is partly under their EULA (download it from DJI and
-# unpack it here), the trained models, and demo photos that carry site GPS.
-dji_thermal_sdk_v1.8_20250829/
+# DJI Thermal SDK: committed so every machine gets it on git pull (delta-T needs
+# libdirp). Only the x64 runtime libs the app loads, the API headers and DJI's
+# license/readme are kept; x86 libs, sample code and utility exes stay out.
+dji_thermal_sdk_v1.8_20250829/utility/
+dji_thermal_sdk_v1.8_20250829/sample/
+dji_thermal_sdk_v1.8_20250829/tsdk-core/lib/*/release_x86/
+
+# Not published: the trained models, and demo photos that carry site GPS.
 annotation_tool/models/*.onnx
 assets/demo*.jpg
 
