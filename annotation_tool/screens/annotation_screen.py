@@ -35,6 +35,7 @@ from annotation_tool.widgets.image_list_panel import ImageListPanel
 from annotation_tool.workers.projection_worker import ProjectionWorker, ProjectionPrefetcher
 from annotation_tool.workers.delta_t_backfill import DeltaTBackfill
 from annotation_tool.canvas import polygon_style
+from annotation_tool.screens import shortcut_map
 
 # Read-ahead around the current photo (projection + decode), nearest first.
 PREFETCH_AHEAD = 3
@@ -79,9 +80,6 @@ class AnnotationScreen(QWidget):
         self._prefetcher = ProjectionPrefetcher(self._cache)
         self._index_by_name: dict[str, int] = {
             p.name: i for i, p in enumerate(project.image_paths)}
-
-        # Registered QShortcuts keyed by action_id for later rebinding
-        self._shortcuts: dict[str, QShortcut] = {}
 
         self._setup_ui()
         self._setup_shortcuts()
@@ -217,9 +215,9 @@ class AnnotationScreen(QWidget):
         "annotate_shading":   ("Shading",                []),
         "annotate_short":     ("Short Circuit",          []),
         "annotate_str_off":   ("String Offline",         []),
-        "annotate_short_s":   ("Short Circuit",          ["S"]),
-        "annotate_veg":       ("Vegetation",             ["V"]),
-        "annotate_dust":      ("Dust",                   ["D"]),
+        "annotate_short_s":   ("Short Circuit",          []),
+        "annotate_veg":       ("Vegetation",             []),
+        "annotate_dust":      ("Dust",                   []),
     }
 
     def _annotation_actions(self) -> dict[str, tuple[str, list[str]]]:
@@ -233,73 +231,108 @@ class AnnotationScreen(QWidget):
             actions[at.custom_action_id(d["name"])] = (d["name"], [])
         return actions
 
+    def _action_slots(self) -> dict:
+        """Every action this screen can run from a key, by action id."""
+        slots = {
+            "next_image": self._next_image,
+            "prev_image": self._prev_image,
+            "mark_reviewed": self._mark_reviewed,
+            "unmark_reviewed": self._unmark_reviewed,
+            "swap_visual": self._swap_visual,
+            "save_now": self._save_now,
+            "fit_view": self._canvas.fit_view,
+            "toggle_markings": self._toggle_markings,
+            "zoom_in": lambda: self._canvas.scale(1.15, 1.15),
+            "zoom_out": lambda: self._canvas.scale(1 / 1.15, 1 / 1.15),
+            "undo": self._undo,
+            "redo": self._redo,
+            "clear_selected": self._clear_selected,
+            "deselect": self._deselect,
+            "scan_anomalies": self._scan_anomalies,
+            "scan_hotspot": self._scan_hotspot,
+            "merge_or_prev": self._m_key_action,
+            "copy_polygon": self._copy_selected,
+            "paste_polygon": self._paste_polygon,
+        }
+        for action_id, (anomaly, _extra) in self._annotation_actions().items():
+            slots[action_id] = (lambda a=anomaly: lambda: self._annotate_type(a))()
+        return slots
+
     def _setup_shortcuts(self):
-        sc = self._shortcuts
+        self._shortcut_objs: list[QShortcut] = []
+        self._key_actions: dict = {}
+        self._last_clashes: tuple = ()
+        # Rebuilt after the event loop turns, not inside prefs.changed: adding a
+        # custom defect emits that signal before its registry entry exists.
+        self._shortcut_rebuild = QTimer(self)
+        self._shortcut_rebuild.setSingleShot(True)
+        self._shortcut_rebuild.setInterval(0)
+        self._shortcut_rebuild.timeout.connect(self._install_shortcuts)
+        self._install_shortcuts()
 
-        def bind(action_id: str, default: str, slot, extra: list[str] | None = None):
-            key = prefs.get(f"shortcut_{action_id}") or default
+    def _install_shortcuts(self):
+        """Bind every key to exactly one action (see shortcut_map): two
+        QShortcuts on one key make Qt fire neither."""
+        for s in self._shortcut_objs:
+            s.setEnabled(False)
+            s.deleteLater()
+        self._shortcut_objs = []
+        self._key_actions = {}
+
+        slots = self._action_slots()
+        entries = [e for e in shortcut_map.thermal_entries(SHORTCUT_REGISTRY, prefs)
+                   if e[0] in slots]
+        keymap, clashes = shortcut_map.resolve(entries)
+        for key, action_id in keymap.items():
             s = QShortcut(QKeySequence(key), self)
-            s.activated.connect(slot)
-            sc[action_id] = s
-            for k in (extra or []):
-                QShortcut(QKeySequence(k), self).activated.connect(slot)
+            s.activated.connect(slots[action_id])
+            self._shortcut_objs.append(s)
+            self._key_actions[key] = slots[action_id]
+        self._report_clashes(clashes)
 
-        bind("next_image",      "Space",  self._next_image,          ["N", "Right", "PgDown"])
-        bind("prev_image",      "Left",   self._prev_image,          ["A", "PgUp"])
-        bind("mark_reviewed",   "Return", self._mark_reviewed,       ["Enter"])
-        bind("unmark_reviewed", "Shift+Return", self._unmark_reviewed)
-        bind("swap_visual",     "T",      self._swap_visual)
-        bind("save_now",        "Ctrl+S", self._save_now)
-        bind("fit_view",        "F",      self._canvas.fit_view)
-        bind("toggle_markings", "Q",      self._toggle_markings)
-        bind("zoom_in",         "+",      lambda: self._canvas.scale(1.15, 1.15), ["="])
-        bind("zoom_out",        "-",      lambda: self._canvas.scale(1 / 1.15, 1 / 1.15))
-        bind("undo",            "Ctrl+Z", self._undo)
-        bind("redo",            "Ctrl+Y", self._redo, ["Ctrl+Shift+Z"])
-        bind("clear_selected",  "Del",    self._clear_selected,      ["Backspace"])
-        bind("deselect",        "Esc",    self._deselect)
-        bind("scan_anomalies",  "P",      self._scan_anomalies)
-        bind("scan_hotspot",    "O",      self._scan_hotspot)
-
-        QShortcut(QKeySequence("M"),      self).activated.connect(self._m_key_action)
-        QShortcut(QKeySequence("Ctrl+C"), self).activated.connect(self._copy_selected)
-        QShortcut(QKeySequence("Ctrl+V"), self).activated.connect(self._paste_polygon)
-
-        for action_id, (anomaly, extra) in self._annotation_actions().items():
-            reg_entry = next((r for r in SHORTCUT_REGISTRY if r[0] == action_id), None)
-            default = reg_entry[2] if reg_entry else ""
-            slot = (lambda a=anomaly: lambda: self._annotate_type(a))()
-            bind(action_id, default, slot, extra)
+    def _report_clashes(self, clashes: list):
+        sig = tuple(clashes)
+        if sig == self._last_clashes:
+            return
+        self._last_clashes = sig
+        if not clashes:
+            return
+        label = lambda aid: shortcut_map.label_of(aid, SHORTCUT_REGISTRY)  # noqa: E731
+        parts = [
+            f'"{key}" belongs to the menu, so "{label(lost)}" has no key' if kept == "menu"
+            else f'"{key}" is set for both "{label(kept)}" and "{label(lost)}", it does "{label(kept)}"'
+            for key, kept, lost in clashes
+        ]
+        text = "Shortcut clash: " + "; ".join(parts) + ". Change it in Preferences (Ctrl+,)."
+        print(text)
+        self._status_bar.showMessage(text, 20000)
 
     def _on_shortcut_pref_changed(self, pref_key: str):
-        if not pref_key.startswith("shortcut_"):
-            return
-        action_id = pref_key[len("shortcut_"):]
-        if action_id in self._shortcuts:
-            self._shortcuts[action_id].setKey(QKeySequence(prefs.get(pref_key)))
+        if pref_key == "" or pref_key.startswith("shortcut_") or pref_key == "thermal_custom_defects":
+            self._shortcut_rebuild.start()
+
+    def _dispatch_key(self, event) -> bool:
+        """Run the action bound to a key event that no QShortcut took (some
+        keyboards send numpad digits only as key events). True if one ran."""
+        if event.key() in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta,
+                           Qt.Key_AltGr, Qt.Key_unknown):
+            return False
+        mods = int(event.modifiers()) & ~int(Qt.KeypadModifier)
+        slot = self._key_actions.get(shortcut_map.norm(QKeySequence(mods | event.key())))
+        if slot is None:
+            return False
+        slot()
+        return True
 
     def eventFilter(self, obj, event):
-        """Catch single-character annotation keys on the canvas viewport."""
         if obj is self._canvas.viewport() and event.type() == QEvent.KeyPress:
-            key_text = event.text()
-            if key_text:
-                for action_id, (anomaly, _) in self._annotation_actions().items():
-                    registered = prefs.get(f"shortcut_{action_id}") or ""
-                    if len(registered) == 1 and registered.lower() == key_text.lower():
-                        self._annotate_type(anomaly)
-                        return True
+            return self._dispatch_key(event)
         return False
 
     def keyPressEvent(self, event):
-        """Fallback for annotation keys when no child widget intercepted them."""
-        key_text = event.text()
-        if key_text:
-            for action_id, (anomaly, _) in self._annotation_actions().items():
-                registered = prefs.get(f"shortcut_{action_id}") or ""
-                if len(registered) == 1 and registered.lower() == key_text.lower():
-                    self._annotate_type(anomaly)
-                    event.accept()
-                    return
+        if self._dispatch_key(event):
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     # ── Draw tool ─────────────────────────────────────────────────────────────
@@ -389,6 +422,7 @@ class AnnotationScreen(QWidget):
         """
         self._delta_t_backfill.stop()
         self._prefetcher.stop()
+        self._image_list.stop_workers()
         for w in [self._worker, *self._retired_workers]:
             if w and w.isRunning():
                 try:
@@ -575,6 +609,8 @@ class AnnotationScreen(QWidget):
             self._on_annotation_cleared(shp_idx)
 
     def _deselect(self):
+        if self._leave_text_field():
+            return
         self._canvas.deselect()
         self._panel.clear_selection()
 
@@ -609,10 +645,21 @@ class AnnotationScreen(QWidget):
         instead of marking the photo reviewed."""
         fw = QApplication.focusWidget()
         if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            in_panel = self._panel.isAncestorOf(fw)
             fw.clearFocus()
             self._canvas.setFocus()
-            if self._panel.selected_shp_index is not None:
+            if in_panel and self._panel.selected_shp_index is not None:
                 self._panel.trigger_save()
+            return True
+        return False
+
+    def _leave_text_field(self) -> bool:
+        """Esc in a text field (panel, image search) hands the keyboard back
+        to the photo, so the single-key shortcuts work again."""
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QAbstractSpinBox)):
+            fw.clearFocus()
+            self._canvas.setFocus()
             return True
         return False
 

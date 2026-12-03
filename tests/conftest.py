@@ -40,3 +40,15 @@ try:  # noqa: SIM105
     import torch  # noqa: F401
 except Exception:  # noqa: BLE001
     pass
+
+# One full QApplication for the whole run, created after the imports above.
+# Tests that only need an event loop ask for QCoreApplication.instance(), and
+# get this one; if a bare QCoreApplication came first, the widget tests
+# (test_shortcuts.py drives the real annotation screen) could not run at all.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+try:
+    from PyQt5.QtWidgets import QApplication
+
+    _QAPP = QApplication.instance() or QApplication([])
+except Exception:  # noqa: BLE001 - no PyQt5: the Qt tests skip themselves
+    _QAPP = None

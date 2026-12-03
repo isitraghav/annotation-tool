@@ -249,6 +249,7 @@ class _KeyCaptureDialog(QDialog):
         self.setWindowTitle(f"Set shortcut — {label}")
         self.setFixedSize(360, 170)
         self._action_id = action_id
+        self._label = label
         self._default = next(r[2] for r in SHORTCUT_REGISTRY if r[0] == action_id)
         # EL and thermography are separate screens with separately-scoped
         # shortcuts, so a key used on one is not a conflict on the other.
@@ -282,19 +283,50 @@ class _KeyCaptureDialog(QDialog):
         if not new_key:
             self.accept()
             return
-        for sid, slabel, _, group in SHORTCUT_REGISTRY:
-            if sid == self._action_id or (group == "EL Testing") != self._is_el:
-                continue
-            existing = prefs.get(f"shortcut_{sid}")
-            if existing and existing == new_key:
-                r = QMessageBox.warning(
+        # Same rules the screens bind with (screens/shortcut_map.py): one key,
+        # one action. Two actions on one key make Qt fire neither, so a clash
+        # is never saved as-is - it is swapped, or refused.
+        from annotation_tool.screens import shortcut_map as sm
+
+        clash = sm.find_conflict(self._action_id, new_key, SHORTCUT_REGISTRY, prefs)
+        if clash is not None:
+            kind, other_id, other_label = clash
+            if kind == "fixed":
+                QMessageBox.warning(
                     self, "Shortcut Conflict",
-                    f'"{new_key}" is already used by "{slabel}".\n\nSave anyway?',
-                    QMessageBox.Save | QMessageBox.Cancel,
+                    f'"{new_key}" is already used by "{other_label}" and can\'t be '
+                    "changed.\n\nPick another key.",
                 )
-                if r != QMessageBox.Save:
+                return
+            if kind == "spare":
+                r = QMessageBox.question(
+                    self, "Shortcut Conflict",
+                    f'"{new_key}" is also a spare key for "{other_label}".\n\n'
+                    f'Use it for "{self._label}" instead? "{other_label}" keeps its main key.',
+                    QMessageBox.Yes | QMessageBox.Cancel,
+                )
+                if r != QMessageBox.Yes:
                     return
-                break
+            else:
+                old_key = prefs.get(f"shortcut_{self._action_id}") or (
+                    "" if self._is_el else self._default)
+                swap_ok = bool(old_key) and sm.norm(old_key) != sm.norm(new_key)
+                if not swap_ok:
+                    QMessageBox.warning(
+                        self, "Shortcut Conflict",
+                        f'"{new_key}" is already used by "{other_label}".\n\n'
+                        "Pick another key, or change that one first.",
+                    )
+                    return
+                r = QMessageBox.question(
+                    self, "Shortcut Conflict",
+                    f'"{new_key}" is already used by "{other_label}".\n\n'
+                    f'Swap keys? "{other_label}" gets "{old_key}".',
+                    QMessageBox.Yes | QMessageBox.Cancel,
+                )
+                if r != QMessageBox.Yes:
+                    return
+                prefs.set(f"shortcut_{other_id}", old_key)
         prefs.set(f"shortcut_{self._action_id}", new_key)
         self.accept()
 

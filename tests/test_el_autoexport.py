@@ -18,7 +18,8 @@ from annotation_tool.screens.el_annotation_screen import ELAnnotationScreen  # n
 
 
 def test_el_autoexport() -> None:
-    app = QApplication([])
+    # conftest already made the one QApplication a process may have.
+    app = QApplication.instance() or QApplication([])  # noqa: F841
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         for name in ("a.png", "b.png"):
@@ -75,7 +76,6 @@ def test_el_autoexport() -> None:
         rows = (out / "defect_analysis_Cell_Wise.csv").read_text(encoding="utf-8")
         assert "a.png" in rows
 
-    del app
     print("EL auto-export OK")
 
 

@@ -511,17 +511,39 @@ class ELAnnotationScreen(QWidget):
             sc.setParent(None)
         self._defect_shortcuts = []
 
-        def add(key, slot):
-            if not key:
+        # One key, one action (screens/shortcut_map.py): a defect key equal to
+        # a fixed EL key, or to another defect's key once case is ignored ("w"
+        # and "W"), would make Qt fire neither. The fixed key keeps it, then
+        # the first defect; the rest are reported instead of silently dying.
+        from annotation_tool.screens import shortcut_map as sm
+        taken = {sm.norm(k): label for k, label in sm.EL_FIXED.items()}
+        taken.update({sm.norm(k): f"{label} (menu)" for k, label in sm.WINDOW_KEYS.items()})
+        clashes: list[str] = []
+
+        def add(key, slot, label=""):
+            k = sm.norm(key)
+            if not k:
                 return
-            sc = QShortcut(QKeySequence(key), self)
+            if k in taken:
+                clashes.append(f'"{k}" ({label}) is already {taken[k]}')
+                return
+            taken[k] = label
+            sc = QShortcut(QKeySequence(k), self)
             sc.setContext(Qt.WidgetWithChildrenShortcut)
             sc.activated.connect(slot)
             self._defect_shortcuts.append(sc)
 
+        add(prefs.get("shortcut_el_toggle_grid"), self._toggle_grid, "Toggle grid")
         for key, defect in shortcuts().items():
-            add(key, lambda d=defect: self._apply_defect(d))
-        add(prefs.get("shortcut_el_toggle_grid"), self._toggle_grid)
+            add(key, lambda d=defect: self._apply_defect(d), defect)
+        if clashes:
+            msg = "Shortcut clash: " + "; ".join(clashes) + ". Change it in Preferences (Ctrl+,)."
+            print(msg)
+            if hasattr(self, "_flash"):
+                try:
+                    self._flash(msg)
+                except Exception:  # noqa: BLE001 - called before the UI exists
+                    pass
 
     def _toggle_grid(self) -> None:
         """Flip the checkbox, not the canvas — it is what drives visibility."""

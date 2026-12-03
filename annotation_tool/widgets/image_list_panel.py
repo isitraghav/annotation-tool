@@ -7,7 +7,7 @@ from pathlib import Path
 
 import concurrent.futures
 
-from PyQt5.QtCore import Qt, QSize, pyqtSignal, QThread, QMutex, QEvent
+from PyQt5.QtCore import Qt, QSize, pyqtSignal, QThread, QMutex
 from PyQt5.QtGui import QPixmap, QImage
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -90,17 +90,16 @@ class _SmoothList(QListWidget):
 
 
 class _SearchEdit(QLineEdit):
-    """Search box that swallows single-key app shortcuts while focused.
+    """Search box.
 
-    The annotation screen binds bare letters (S, V, D, P, O…) as QShortcuts on
-    the window, which would otherwise fire instead of typing into this box.
+    QLineEdit already takes typed characters and its own editing keys ahead of
+    the window's single-key shortcuts, so letters, digits and Space type into
+    the box. Everything else is left to the shortcuts: this used to swallow
+    every key, so after one click here Esc, Enter, PgDown and Ctrl+Z did
+    nothing and next-image and the defect keys looked broken. Esc or Enter now
+    hands the keyboard back to the photo (AnnotationScreen._deselect /
+    _mark_reviewed).
     """
-
-    def event(self, e):
-        if e.type() == QEvent.ShortcutOverride:
-            e.accept()
-            return True
-        return super().event(e)
 
 
 class _ImageItemWidget(QWidget):
@@ -304,7 +303,13 @@ class ImageListPanel(QWidget):
             if item:
                 item.setSizeHint(QSize(w + 10, item_h))
 
-    def closeEvent(self, event):
+    def stop_workers(self) -> None:
+        """Stop the thumbnail thread. Called by AnnotationScreen.stop_workers:
+        closeEvent alone never runs for a widget inside a window, so the thread
+        outlived the screen and destroying a running QThread aborts the app."""
         self._loader.stop()
         self._loader.wait(2000)
+
+    def closeEvent(self, event):
+        self.stop_workers()
         super().closeEvent(event)
